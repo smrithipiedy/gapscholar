@@ -1,0 +1,166 @@
+"""Agent 1: Reader — extracts claims, method, datasets, metrics, and limitations with page numbers."""
+
+from __future__ import annotations
+
+from langchain_core.prompts import ChatPromptTemplate
+
+from app.config import get_settings
+from app.schemas import ParsedPaper, QuotedFact, ReaderOutput
+from app.services.llm import (
+    DATA_SECURITY_RULE,
+    get_effective_max_chars,
+    invoke_structured,
+    wrap_paper_data,
+)
+from app.services.logger import get_logger
+from app.services.pdf_loader import format_paper_with_pages
+from app.services.verifier import verify_quote_on_page
+
+READER_PROMPT = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        (
+            "You are the Reader agent in GapScholar, a scientific peer-review system.\n"
+            f"{DATA_SECURITY_RULE}\n\n"
+            "Extract the paper's key structured facts. Each page is labeled `[Page N]`.\n"
+            "Explicitly extract:\n"
+            "- `experiments_and_ablations`: component ablations (e.g. Table N), model-level comparisons "
+            "(open vs closed source), correlation analyses, human evaluations, error analyses, case studies, "
+            "and runtime/compute cost measurements.\n"
+            "- `limitations` and `future_work` statements stated by the authors.\n"
+            "For EVERY item in claims, method, datasets, metrics, experiments_and_ablations, limitations, and future_work:\n"
+            "- Copy a short, EXACT verbatim quote (15-160 characters) from the PDF text.\n"
+            "- Set `page` to the exact 1-indexed `[Page N]` where that quote appears.\n"
+            "- Never fabricate quotes or paraphrase inside the `quote` field.\n"
+            "If a category is not mentioned in the paper, return an empty list for it."
+        ),
+    ),
+    (
+        "human",
+        "Paper metadata title: {title}\n\n{paper_data}",
+    ),
+])
+
+
+def _filter_verified_facts(paper: ParsedPaper, facts: list[QuotedFact]) -> tuple[list[QuotedFact], int, int]:
+    kept: list[QuotedFact] = []
+    dropped = 0
+    for f in facts:
+        ok, _ = verify_quote_on_page(paper, f.page, f.quote)
+        if ok:
+            kept.append(f)
+        else:
+            dropped += 1
+    return kept, len(kept), dropped
+
+
+def _merge_reader_outputs(base: ReaderOutput, extra: ReaderOutput) -> ReaderOutput:
+    """Merge verified facts from two section chunks without duplicating identical quotes."""
+    for field in ("claims", "method", "datasets", "metrics", "experiments_and_ablations", "limitations", "future_work"):
+        existing = list(getattr(base, field, []))
+        seen = {f.quote.strip().lower() for f in existing}
+        for item in getattr(extra, field, []):
+            key = item.quote.strip().lower()
+            if key not in seen:
+                seen.add(key)
+                existing.append(item)
+        setattr(base, field, existing)
+    if not base.summary and extra.summary:
+        base.summary = extra.summary
+    return base
+
+
+def _chunk_paper_by_sections(paper: ParsedPaper, max_chars: int) -> list[str]:
+    """Split a long paper into at most 2 high-signal section chunks (front vs. back) for Groq."""
+    total_chars = sum(len(p.text) for p in paper.pages)
+    if total_chars <= max_chars or len(paper.pages) < 4:
+        return [format_paper_with_pages(paper, max_chars=max_chars)]
+
+    mid = len(paper.pages) // 2
+    front = ParsedPaper(
+        title=paper.title,
+        num_pages=mid,
+        pages=paper.pages[:mid],
+    )
+    back = ParsedPaper(
+        title=paper.title,
+        num_pages=len(paper.pages) - mid,
+        pages=paper.pages[mid:],
+    )
+    return [
+        format_paper_with_pages(front, max_chars=max_chars),
+        format_paper_with_pages(back, max_chars=max_chars),
+    ]
+
+
+def run_reader(state: dict, *, llm=None) -> dict:
+    paper: ParsedPaper = state["paper"]
+    max_chars = get_effective_max_chars("reader")
+    chunks = _chunk_paper_by_sections(paper, max_chars) if llm is None else [format_paper_with_pages(paper, max_chars=max_chars)]
+
+    merged: ReaderOutput | None = None
+    total_prompt = 0
+    total_completion = 0
+    total_elapsed = 0
+    last_telemetry: dict = {}
+
+    for chunk_text in chunks:
+        parsed, telemetry = invoke_structured(
+            prompt=READER_PROMPT,
+            schema=ReaderOutput,
+            variables={"title": paper.title, "paper_data": wrap_paper_data(chunk_text)},
+            temperature=0.1,
+            llm=llm,
+        )
+        total_prompt += telemetry.get("prompt_tokens", 0)
+        total_completion += telemetry.get("completion_tokens", 0)
+        total_elapsed += telemetry.get("elapsed_ms", 0)
+        last_telemetry = telemetry
+        merged = parsed if merged is None else _merge_reader_outputs(merged, parsed)
+
+    assert merged is not None
+    parsed = merged
+    telemetry = {
+        **last_telemetry,
+        "elapsed_ms": total_elapsed,
+        "prompt_tokens": total_prompt,
+        "completion_tokens": total_completion,
+        "total_tokens": total_prompt + total_completion,
+    }
+
+    # Code-verify every extracted quote so downstream agents only see grounded facts
+    total_verified = 0
+    total_dropped = 0
+    for field in ("claims", "method", "datasets", "metrics", "experiments_and_ablations", "limitations", "future_work"):
+        raw_items = getattr(parsed, field, [])
+        kept, ok_count, drop_count = _filter_verified_facts(paper, raw_items)
+        setattr(parsed, field, kept)
+        total_verified += ok_count
+        total_dropped += drop_count
+
+    parsed.verified_quotes = total_verified
+    parsed.unverified_quotes_dropped = total_dropped
+    if not parsed.title:
+        parsed.title = paper.title
+
+    logger = get_logger(state.get("run_id", ""))
+    if logger:
+        logger.log_agent(
+            "reader",
+            step="extract",
+            **telemetry,
+            input_data={"title": paper.title, "num_pages": paper.num_pages},
+            output_data={
+                "claims": len(parsed.claims),
+                "method": len(parsed.method),
+                "datasets": len(parsed.datasets),
+                "metrics": len(parsed.metrics),
+                "experiments_and_ablations": len(parsed.experiments_and_ablations),
+                "limitations": len(parsed.limitations),
+                "future_work": len(parsed.future_work),
+                "verified_quotes": total_verified,
+                "unverified_quotes_dropped": total_dropped,
+            },
+        )
+
+    return {"reader_output": parsed}

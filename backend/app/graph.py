@@ -1,0 +1,260 @@
+"""GapScholar LangGraph orchestration.
+
+Quick LangGraph primer (if you already know LangChain):
+- A LangGraph is just a state machine where every node is a Python function:
+      def my_node(state: GapScholarState) -> dict: ...
+  It reads fields from `state` and returns a dict of fields to update.
+- `Annotated[list[X], operator.add]` is a "reducer": instead of overwriting the
+  list, LangGraph APPENDS each node's returned items to the existing list.
+  This is essential when parallel Critic nodes finish at the same time.
+- `Send("node_name", payload)` dynamically spawns parallel copies of a node
+  (like a map step). Here we use `Send` to run 3 Critics in parallel — one per
+  review lens — and again to send weak-but-promising gaps back to their Critic
+  for ONE revision.
+- `add_conditional_edges(source, router_fn)` decides where to go next based on
+  the current state.
+
+Flow:
+  Reader -> Planner -> Citation Scout -> [Critics in parallel via Send]
+         -> Defender -> (if any gap needs 1 revision: Send back to Critic)
+         -> Novelty Checker -> Ranker -> END
+"""
+
+from __future__ import annotations
+
+import operator
+from typing import Annotated, Callable, Optional, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Send
+
+from app.schemas import (
+    CandidateGap,
+    CitationScoutOutput,
+    DefendedGap,
+    FinalGapCard,
+    NoveltyCheckedGap,
+    ParsedPaper,
+    ReaderOutput,
+    RejectedGap,
+    ReviewLens,
+)
+
+
+def merge_gaps_by_id(
+    existing: list[CandidateGap],
+    incoming: list[CandidateGap],
+) -> list[CandidateGap]:
+    """LangGraph reducer that merges parallel Critic outputs by `gap_id`.
+
+    Instead of blindly appending (`operator.add`), if a retried gap arrives with the
+    same `gap_id`, we keep the version with the higher `revision_count` so retries
+    never create duplicates in graph state.
+    """
+    merged: dict[str, CandidateGap] = {}
+    for g in existing or []:
+        merged[g.gap_id] = g
+    for g in incoming or []:
+        prev = merged.get(g.gap_id)
+        if prev is None or g.revision_count >= prev.revision_count:
+            merged[g.gap_id] = g
+    return list(merged.values())
+
+
+# ---------------------------------------------------------------------------
+# 1. Shared Graph State
+#    Every node receives a dict matching this shape and returns partial updates.
+# ---------------------------------------------------------------------------
+
+class GapScholarState(TypedDict, total=False):
+    # Inputs (set once when the graph starts)
+    run_id: str
+    paper: ParsedPaper
+
+    # Linear stage outputs (each node overwrites its own field)
+    reader_output: ReaderOutput
+    lenses: list[ReviewLens]
+    citation_scout: CitationScoutOutput
+
+    # Fan-out stage outputs:
+    # - candidate_gaps merges by gap_id so parallel Critics & retries never duplicate gaps.
+    # - defended_gaps / rejected_gaps append safely with operator.add.
+    candidate_gaps: Annotated[list[CandidateGap], merge_gaps_by_id]
+    defended_gaps: Annotated[list[DefendedGap], operator.add]
+    rejected_gaps: Annotated[list[RejectedGap], operator.add]
+
+    # Revision queue: OVERWRITTEN by Defender on each pass so gaps only bounce
+    # back to their critic once (never an infinite loop).
+    gaps_to_revise: list[CandidateGap]
+
+    # Final stage outputs
+    novelty_gaps: list[NoveltyCheckedGap]
+    final_gaps: list[FinalGapCard]
+
+    # Optional non-fatal warnings collected across stages
+    warnings: Annotated[list[str], operator.add]
+
+
+class CriticTaskState(TypedDict, total=False):
+    """Per-worker payload passed by `Send("critic", payload)` to each parallel Critic."""
+    run_id: str
+    paper: ParsedPaper
+    reader_output: ReaderOutput
+    citation_scout: CitationScoutOutput
+    lens: ReviewLens
+    revision_gap: Optional[CandidateGap]  # None on first pass; populated on 1-time revision
+
+
+# ---------------------------------------------------------------------------
+# 2. Routing functions (used by add_conditional_edges)
+# ---------------------------------------------------------------------------
+
+def fan_out_critics(state: GapScholarState) -> list[Send]:
+    """After Citation Scout, launch one Critic node per ReviewLens in parallel."""
+    lenses = state.get("lenses", [])
+    return [
+        Send(
+            "critic",
+            {
+                "run_id": state["run_id"],
+                "paper": state["paper"],
+                "reader_output": state["reader_output"],
+                "citation_scout": state["citation_scout"],
+                "lens": lens,
+                "revision_gap": None,
+            },
+        )
+        for lens in lenses
+    ]
+
+
+def route_after_defender(state: GapScholarState) -> list[Send] | str:
+    """After Defender:
+    - If Defender flagged any weak-but-promising gap (with revision_count == 0),
+      send each back to the Critic node ONCE using Send.
+    - Otherwise proceed straight to Novelty Checker.
+    """
+    to_revise = [
+        g for g in state.get("gaps_to_revise", []) if g.revision_count == 0
+    ]
+    if not to_revise:
+        return "novelty_checker"
+
+    lens_by_id = {l.id: l for l in state.get("lenses", [])}
+    sends: list[Send] = []
+    for gap in to_revise:
+        lens = lens_by_id.get(gap.lens_id)
+        if lens is None:
+            continue
+        sends.append(
+            Send(
+                "critic",
+                {
+                    "run_id": state["run_id"],
+                    "paper": state["paper"],
+                    "reader_output": state["reader_output"],
+                    "citation_scout": state["citation_scout"],
+                    "lens": lens,
+                    "revision_gap": gap,
+                },
+            )
+        )
+    return sends if sends else "novelty_checker"
+
+
+# ---------------------------------------------------------------------------
+# 3. Graph Builder
+#    Accepts callables for each node so we can plug in stubs first, then swap
+#    in real LLM agents one at a time without changing the graph wiring.
+# ---------------------------------------------------------------------------
+
+def build_gapscholar_graph(
+    *,
+    reader_fn: Callable,
+    planner_fn: Callable,
+    citation_scout_fn: Callable,
+    critic_fn: Callable,
+    defender_fn: Callable,
+    novelty_checker_fn: Callable,
+    ranker_fn: Callable,
+):
+    """Compile and return the GapScholar StateGraph."""
+    graph = StateGraph(GapScholarState)
+
+    # Register every node (just like naming steps in a pipeline)
+    graph.add_node("reader", reader_fn)
+    graph.add_node("planner", planner_fn)
+    graph.add_node("citation_scout", citation_scout_fn)
+    graph.add_node("critic", critic_fn)
+    graph.add_node("defender", defender_fn)
+    graph.add_node("novelty_checker", novelty_checker_fn)
+    graph.add_node("ranker", ranker_fn)
+
+    # Linear edges: START -> Reader -> Planner -> Citation Scout
+    graph.add_edge(START, "reader")
+    graph.add_edge("reader", "planner")
+    graph.add_edge("planner", "citation_scout")
+
+    # Parallel fan-out: Citation Scout -> 3 Critic workers (via Send)
+    graph.add_conditional_edges("citation_scout", fan_out_critics, ["critic"])
+
+    # LangGraph waits for ALL parallel Critic workers to finish before Defender runs
+    graph.add_edge("critic", "defender")
+
+    # Conditional loop: Defender either sends weak-but-promising gaps back to
+    # their Critic ONCE, or advances directly to Novelty Checker.
+    graph.add_conditional_edges(
+        "defender",
+        route_after_defender,
+        ["critic", "novelty_checker"],
+    )
+
+    # Final linear edges: Novelty Checker -> Ranker -> END
+    graph.add_edge("novelty_checker", "ranker")
+    graph.add_edge("ranker", END)
+
+    return graph.compile()
+
+
+def build_stub_graph():
+    """Convenience builder wired with all 7 stub agents."""
+    from app.agents.stubs import (
+        stub_citation_scout,
+        stub_critic,
+        stub_defender,
+        stub_novelty_checker,
+        stub_planner,
+        stub_ranker,
+        stub_reader,
+    )
+
+    return build_gapscholar_graph(
+        reader_fn=stub_reader,
+        planner_fn=stub_planner,
+        citation_scout_fn=stub_citation_scout,
+        critic_fn=stub_critic,
+        defender_fn=stub_defender,
+        novelty_checker_fn=stub_novelty_checker,
+        ranker_fn=stub_ranker,
+    )
+
+
+def build_live_graph():
+    """Convenience builder wired with all 7 real ChatGroq-powered agents."""
+    from app.agents.citation_scout import run_citation_scout
+    from app.agents.critic import run_critic
+    from app.agents.defender import run_defender
+    from app.agents.novelty_checker import run_novelty_checker
+    from app.agents.planner import run_planner
+    from app.agents.ranker import run_ranker
+    from app.agents.reader import run_reader
+
+    return build_gapscholar_graph(
+        reader_fn=run_reader,
+        planner_fn=run_planner,
+        citation_scout_fn=run_citation_scout,
+        critic_fn=run_critic,
+        defender_fn=run_defender,
+        novelty_checker_fn=run_novelty_checker,
+        ranker_fn=run_ranker,
+    )

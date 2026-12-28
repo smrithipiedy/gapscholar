@@ -1,0 +1,461 @@
+"""Pydantic schemas shared across agents, API responses, and logging."""
+
+from __future__ import annotations
+
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field, field_validator
+
+# Novelty labels: STRICTLY forbids "proven novel" anywhere in the system.
+NoveltyStatus = Literal["no match found", "partial overlap", "direct overlap", "likely solved", "not checked"]
+RetrievalCoverage = Literal["none", "limited", "adequate"]
+GapOrigin = Literal["author_acknowledged", "discovered"]
+CapabilityType = Literal["missing", "untested", "methodological", "evaluation"]
+GapClassification = Literal[
+    "not_evaluated",
+    "partially_evaluated",
+    "methodological_limitation",
+    "already_addressed",
+    "unsupported",
+]
+DefenderVerdict = Literal["survives", "revise", "rejected"]
+ContradictionType = Literal[
+    "none",
+    "already_addressed",
+    "contradicted_by_experiment",
+    "weak_evidence_context_only",
+    "untested_not_missing",
+]
+ConfidenceLevel = Literal["low", "medium", "high"]
+PaperSourceAPI = Literal["semantic_scholar", "openalex", "arxiv"]
+
+
+# ---------------------------------------------------------------------------
+# Parsed PDF structures
+# ---------------------------------------------------------------------------
+
+class PaperPage(BaseModel):
+    page: int = Field(..., ge=1, description="1-indexed PDF page number")
+    text: str
+
+
+class PaperSection(BaseModel):
+    title: str
+    start_page: int = Field(..., ge=1)
+    end_page: int = Field(..., ge=1)
+    text: str
+
+
+class ParsedPaper(BaseModel):
+    title: str = ""
+    authors: list[str] = Field(default_factory=list)
+    num_pages: int = Field(..., ge=1)
+    source: str = ""  # filename or normalized URL
+    pages: list[PaperPage] = Field(default_factory=list)
+    sections: list[PaperSection] = Field(default_factory=list)
+    full_text_preview: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Reader Agent output
+# ---------------------------------------------------------------------------
+
+class QuotedFact(BaseModel):
+    text: str = Field(..., description="Concise statement in your own words.")
+    quote: str = Field(..., description="Exact verbatim quote copied from the cited page.")
+    page: int = Field(..., ge=1, description="1-indexed page number where the quote appears.")
+
+
+class ReaderOutput(BaseModel):
+    title: str = Field(default="", description="Paper title as written in the PDF.")
+    summary: str = Field(..., description="2-3 sentence summary of the paper's goal and contribution.")
+    claims: list[QuotedFact] = Field(default_factory=list, description="Main claims and findings.")
+    method: list[QuotedFact] = Field(default_factory=list, description="Key methodology components.")
+    datasets: list[QuotedFact] = Field(default_factory=list, description="Datasets or benchmarks used.")
+    metrics: list[QuotedFact] = Field(default_factory=list, description="Evaluation metrics and key results.")
+    experiments_and_ablations: list[QuotedFact] = Field(
+        default_factory=list,
+        description="Key component ablations, model-level comparisons, correlation analyses, human evaluations, error analyses, tables, and runtime/cost measurements.",
+    )
+    limitations: list[QuotedFact] = Field(default_factory=list, description="Limitations stated by the authors.")
+    future_work: list[QuotedFact] = Field(default_factory=list, description="Future-work directions stated by the authors.")
+    verified_quotes: int = 0
+    unverified_quotes_dropped: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Planner Agent output
+# ---------------------------------------------------------------------------
+
+class ReviewLens(BaseModel):
+    id: str = Field(..., description="Short snake_case identifier, e.g. 'eval_validity'.")
+    name: str = Field(..., description="Human-readable lens name.")
+    description: str = Field(..., description="What weaknesses or blind spots this lens inspects.")
+    rationale: str = Field(..., description="Why this lens matters specifically for this paper.")
+    questions: list[str] = Field(default_factory=list, description="2-3 concrete questions for the critic.")
+
+
+class PlannerOutput(BaseModel):
+    lenses: list[ReviewLens] = Field(
+        ...,
+        min_length=3,
+        max_length=3,
+        description="Exactly 3 review lenses tailored to this paper.",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Citation Scout / External Paper API output
+# ---------------------------------------------------------------------------
+
+class ExternalPaper(BaseModel):
+    paper_id: str = Field(..., description="Canonical ID returned by the source API.")
+    title: str
+    authors: list[str] = Field(default_factory=list)
+    year: Optional[int] = None
+    venue: str = ""
+    abstract: str = ""
+    url: str = ""
+    doi: str = ""
+    arxiv_id: str = ""
+    citation_count: Optional[int] = None
+    relation: Literal["related", "citing", "novelty_match"] = "related"
+    source_api: PaperSourceAPI
+
+
+class CitationScoutOutput(BaseModel):
+    queries_used: list[str] = Field(default_factory=list)
+    sources_used: list[str] = Field(default_factory=list)
+    related_papers: list[ExternalPaper] = Field(default_factory=list)
+    citing_papers: list[ExternalPaper] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Critic Agent output
+# ---------------------------------------------------------------------------
+
+class EvidenceItem(BaseModel):
+    page: int = Field(..., ge=1, description="1-indexed page number in the paper.")
+    quote: str = Field(..., description="Exact verbatim quote copied from that page.")
+    verified: Optional[bool] = Field(default=None, description="Set by deterministic Python code, never LLM.")
+    match_note: str = Field(default="", description="Reason why verification passed or failed.")
+
+
+class CandidateGap(BaseModel):
+    gap_id: str = Field(..., description="Unique ID for this gap, e.g. 'lens1-g1'.")
+    lens_id: str
+    lens_name: str
+    title: str = Field(..., description="Short, specific title for the research gap.")
+    problem: str = Field(..., description="Clear description of what is missing or flawed.")
+    evidence: list[EvidenceItem] = Field(default_factory=list, description="At least 1 verbatim quote with page.")
+    suggested_experiment: str = Field(..., description="Concrete experiment to address or test this gap.")
+    preliminary_feasibility: int = Field(default=3, ge=1, le=5)
+    related_paper_ids: list[str] = Field(
+        default_factory=list,
+        description="IDs from the provided Citation Scout paper list ONLY.",
+    )
+    origin: GapOrigin = "discovered"
+    capability_type: CapabilityType = "evaluation"
+    is_hypothesis: bool = False
+    merged_from: list[str] = Field(default_factory=list)
+    revision_count: int = 0
+    defender_feedback: str = ""
+    revision_history: list[str] = Field(default_factory=list)
+
+
+class CriticDraftGap(BaseModel):
+    """Schema the LLM outputs directly for each gap (no internal tracking fields)."""
+    title: str = Field(..., description="Short, specific title for the research gap.")
+    problem: str = Field(..., description="Clear explanation of what is missing, unverified, or fragile.")
+    evidence: list[EvidenceItem] = Field(
+        ...,
+        min_length=1,
+        description="1 to 3 exact verbatim quotes with 1-indexed page numbers.",
+    )
+    suggested_experiment: str = Field(..., description="Concrete follow-up experiment, dataset, or ablation.")
+    preliminary_feasibility: int = Field(..., ge=1, le=5, description="1=very hard, 5=straightforward.")
+    related_paper_ids: list[str] = Field(
+        default_factory=list,
+        description="Only paper_id strings copied verbatim from the provided API paper list.",
+    )
+    origin: GapOrigin = Field(
+        default="discovered",
+        description="'author_acknowledged' if directly stated in paper limitations/future work, else 'discovered'.",
+    )
+    capability_type: CapabilityType = Field(
+        default="evaluation",
+        description="'untested' if capability is simply not evaluated yet; 'missing' if demonstrably absent; 'methodological' or 'evaluation'.",
+    )
+    is_hypothesis: bool = Field(
+        default=False,
+        description="True when proposing a speculative research hypothesis (e.g. potential bias) not yet empirically demonstrated in the paper.",
+    )
+
+
+class CriticOutput(BaseModel):
+    gaps: list[CriticDraftGap] = Field(default_factory=list, max_length=3)
+
+
+# ---------------------------------------------------------------------------
+# Defender Agent output
+# ---------------------------------------------------------------------------
+
+class DefenderLLMResult(BaseModel):
+    verdict: DefenderVerdict = Field(
+        ...,
+        description=(
+            "'survives' if the gap genuinely holds after reading the paper; "
+            "'revise' if it is weak/imprecise but promising and worth one revision; "
+            "'rejected' if the paper already addresses it or the argument is flawed."
+        ),
+    )
+    challenge: str = Field(..., description="Strongest counter-argument using the paper's own text.")
+    defense_quote: str = Field(
+        default="",
+        description="Optional verbatim quote from the paper that supports your challenge.",
+    )
+    defense_page: Optional[int] = Field(
+        default=None,
+        description="1-indexed page number for defense_quote if provided.",
+    )
+    feedback_for_critic: str = Field(
+        default="",
+        description="Actionable instructions if verdict is 'revise'.",
+    )
+    contradiction_type: ContradictionType = Field(
+        default="none",
+        description="Type of issue found when cross-checking the full paper.",
+    )
+    classification: GapClassification = Field(
+        default="not_evaluated",
+        description=(
+            "Classify the gap strictly as: 'not_evaluated', 'partially_evaluated', "
+            "'methodological_limitation', 'already_addressed', or 'unsupported'."
+        ),
+    )
+    partially_addresses: str = Field(
+        default="",
+        description="Any existing experiment, ablation, correlation, human eval, case study, or error analysis that partially or fully addresses this gap.",
+    )
+    contradictory_evidence: list[EvidenceItem] = Field(default_factory=list)
+
+
+class DefendedGap(BaseModel):
+    gap: CandidateGap
+    verdict: DefenderVerdict
+    challenge: str
+    defense_quote: str = ""
+    defense_page: Optional[int] = None
+    defense_quote_verified: Optional[bool] = None
+    feedback_for_critic: str = ""
+    contradiction_type: ContradictionType = "none"
+    classification: GapClassification = "not_evaluated"
+    partially_addresses: str = ""
+    contradictory_evidence: list[EvidenceItem] = Field(default_factory=list)
+
+
+class DefenderBatchItem(DefenderLLMResult):
+    gap_id: str = Field(..., description="The exact gap_id being defended.")
+
+
+class DefenderBatchOutput(BaseModel):
+    reviews: list[DefenderBatchItem] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Novelty Checker Agent output
+# ---------------------------------------------------------------------------
+
+class NoveltyLLMResult(BaseModel):
+    status: Literal["no match found", "partial overlap", "direct overlap", "likely solved"] = Field(
+        ...,
+        description=(
+            "Use 'no match found' when search results do not address this gap (NEVER claim 'proven novel'); "
+            "'partial overlap' when adjacent work covers part of the problem; "
+            "'direct overlap' or 'likely solved' when retrieved work directly addresses the gap."
+        ),
+    )
+    rationale: str = Field(..., description="Brief explanation distinguishing direct overlap, partial overlap, and unrelated work.")
+    closest_paper_ids: list[str] = Field(
+        default_factory=list,
+        description="Only paper_id strings from the retrieved candidate list that are actually relevant (not unrelated).",
+    )
+    unrelated_count: int = Field(
+        default=0,
+        ge=0,
+        description="How many retrieved candidate papers were unrelated to the actual gap.",
+    )
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def forbid_proven_novel(cls, v: str) -> str:
+        if isinstance(v, str) and "proven" in v.lower():
+            return "no match found"
+        return v
+
+
+class NoveltyCheckedGap(BaseModel):
+    gap: CandidateGap
+    defender_challenge: str = ""
+    classification: GapClassification = "not_evaluated"
+    partially_addresses: str = ""
+    contradictory_evidence: list[EvidenceItem] = Field(default_factory=list)
+    novelty_status: NoveltyStatus = "not checked"
+    novelty_rationale: str = ""
+    retrieval_coverage: RetrievalCoverage = "adequate"
+    literature_verified: bool = True
+    unrelated_count: int = 0
+    search_queries: list[str] = Field(default_factory=list)
+    closest_work: list[ExternalPaper] = Field(default_factory=list)
+
+
+class NoveltyBatchItem(NoveltyLLMResult):
+    gap_id: str = Field(..., description="The exact gap_id being checked.")
+
+
+class NoveltyBatchOutput(BaseModel):
+    checks: list[NoveltyBatchItem] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Ranker Agent output
+# ---------------------------------------------------------------------------
+
+class GapScoreLLM(BaseModel):
+    gap_id: str
+    evidence_score: int = Field(..., ge=1, le=5)
+    novelty_score: int = Field(..., ge=1, le=5)
+    feasibility_score: int = Field(..., ge=1, le=5)
+    confidence: ConfidenceLevel
+    ranking_note: str = Field(..., description="One concise sentence explaining this gap's rank.")
+    suggested_experiment: str = Field(default="", description="Refined concrete experiment if helpful.")
+    duplicate_of_gap_id: str = Field(
+        default="",
+        description="If this gap describes the same underlying research problem as a higher-ranked gap, set that gap_id here.",
+    )
+
+
+class RankerLLMOutput(BaseModel):
+    ranked: list[GapScoreLLM] = Field(default_factory=list)
+
+
+class FinalGapCard(BaseModel):
+    rank: int
+    gap_id: str
+    lens_name: str
+    title: str
+    problem: str
+    evidence: list[EvidenceItem]
+    defender_challenge: str = ""
+    novelty_status: NoveltyStatus
+    novelty_rationale: str = ""
+    closest_work: list[ExternalPaper] = Field(default_factory=list)
+    suggested_experiment: str
+    confidence: ConfidenceLevel
+    evidence_score: int = Field(..., ge=1, le=5)
+    novelty_score: int = Field(..., ge=1, le=5)
+    feasibility_score: int = Field(..., ge=1, le=5)
+    overall_score: float
+    ranking_note: str = ""
+    revision_count: int = 0
+    origin: GapOrigin = "discovered"
+    capability_type: CapabilityType = "evaluation"
+    is_hypothesis: bool = False
+    retrieval_coverage: RetrievalCoverage = "adequate"
+    literature_verified: bool = True
+    merged_from: list[str] = Field(default_factory=list)
+    classification: GapClassification = "not_evaluated"
+    partially_addresses: str = ""
+    contradictory_evidence: list[EvidenceItem] = Field(default_factory=list)
+
+
+class RejectedGap(BaseModel):
+    gap_id: str
+    lens_name: str
+    title: str
+    stage: Literal["quote_verification", "defender", "duplicate", "novelty_checker", "ranker_overflow"]
+    reason: str
+    evidence: list[EvidenceItem] = Field(default_factory=list)
+    closest_work: list[ExternalPaper] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Single-prompt Baseline output
+# ---------------------------------------------------------------------------
+
+class BaselineGapLLM(BaseModel):
+    title: str
+    problem: str
+    evidence_quote: str = ""
+    evidence_page: Optional[int] = None
+    suggested_experiment: str = ""
+    confidence: ConfidenceLevel = "medium"
+
+
+class BaselineLLMOutput(BaseModel):
+    summary: str = ""
+    gaps: list[BaselineGapLLM] = Field(default_factory=list, max_length=5)
+
+
+class BaselineGapResult(BaseModel):
+    title: str
+    problem: str
+    evidence_quote: str = ""
+    evidence_page: Optional[int] = None
+    quote_verified: Optional[bool] = None
+    quote_note: str = ""
+    suggested_experiment: str = ""
+    confidence: ConfidenceLevel = "medium"
+
+
+class BaselineResult(BaseModel):
+    run_id: str
+    paper_title: str
+    num_pages: int
+    summary: str
+    gaps: list[BaselineGapResult] = Field(default_factory=list)
+    verified_quote_count: int = 0
+    total_tokens: int = 0
+    elapsed_ms: int = 0
+    model: str = ""
+    markdown_report: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Agent Log + Full Run Result
+# ---------------------------------------------------------------------------
+
+class AgentLogEntry(BaseModel):
+    agent: str
+    step: str = ""
+    provider: str = ""
+    model: str = ""
+    started_at: str
+    elapsed_ms: int
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    input_data: dict = Field(default_factory=dict)
+    output_data: dict = Field(default_factory=dict)
+    error: Optional[str] = None
+
+
+class GapScholarResult(BaseModel):
+    run_id: str
+    mode: Literal["stub", "live"] = "live"
+    paper_title: str
+    paper_source: str
+    num_pages: int
+    summary: str = ""
+    reader: Optional[ReaderOutput] = None
+    lenses: list[ReviewLens] = Field(default_factory=list)
+    citation_scout: Optional[CitationScoutOutput] = None
+    top_gaps: list[FinalGapCard] = Field(default_factory=list)
+    rejected_gaps: list[RejectedGap] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    total_tokens: int = 0
+    elapsed_ms: int = 0
+    model: str = ""
+    markdown_report: str = ""
+    agent_logs_path: str = ""
