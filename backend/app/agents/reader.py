@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 from langchain_core.prompts import ChatPromptTemplate
 
 from app.config import get_settings
@@ -22,11 +24,14 @@ READER_PROMPT = ChatPromptTemplate.from_messages([
         (
             "You are the Reader agent in GapScholar, a scientific peer-review system.\n"
             f"{DATA_SECURITY_RULE}\n\n"
-            "Extract the paper's key structured facts. Each page is labeled `[Page N]`.\n"
-            "Explicitly extract:\n"
-            "- `experiments_and_ablations`: component ablations (e.g. Table N), model-level comparisons "
-            "(open vs closed source), correlation analyses, human evaluations, error analyses, case studies, "
-            "and runtime/compute cost measurements.\n"
+            "Construct a structured research profile (NOT a plain summary). Each page is labeled `[Page N]`.\n"
+            "Extract:\n"
+            "- `research_problem`, `assumptions`, `baselines`, and `conclusions`.\n"
+            "- `experiments_and_ablations`: component ablations (e.g. Table N), model-level comparisons, "
+            "correlation analyses, human evaluations, error analyses, case studies, and runtime/cost.\n"
+            "- `experimental_matrix`: one row per experiment/ablation/analysis recording `research_question`, "
+            "`method`, `variables`, `dataset`, `population`, `metrics`, `findings`, `not_established`, "
+            "`evidence_page`, and `evidence_ref`. Do NOT confuse mentioning a topic with experimentally investigating it.\n"
             "- `limitations` and `future_work` statements stated by the authors.\n"
             "For EVERY item in claims, method, datasets, metrics, experiments_and_ablations, limitations, and future_work:\n"
             "- Copy a short, EXACT verbatim quote (15-160 characters) from the PDF text.\n"
@@ -67,6 +72,18 @@ def _merge_reader_outputs(base: ReaderOutput, extra: ReaderOutput) -> ReaderOutp
         setattr(base, field, existing)
     if not base.summary and extra.summary:
         base.summary = extra.summary
+    if not base.research_problem and extra.research_problem:
+        base.research_problem = extra.research_problem
+    if not base.conclusions and extra.conclusions:
+        base.conclusions = extra.conclusions
+    base.assumptions = list(dict.fromkeys([*base.assumptions, *extra.assumptions]))
+    base.baselines = list(dict.fromkeys([*base.baselines, *extra.baselines]))
+    seen_exp = {(e.research_question.strip().lower(), e.evidence_page) for e in base.experimental_matrix}
+    for row in extra.experimental_matrix:
+        key = (row.research_question.strip().lower(), row.evidence_page)
+        if key not in seen_exp:
+            seen_exp.add(key)
+            base.experimental_matrix.append(row)
     return base
 
 
@@ -98,23 +115,43 @@ def run_reader(state: dict, *, llm=None) -> dict:
     max_chars = get_effective_max_chars("reader")
     chunks = _chunk_paper_by_sections(paper, max_chars) if llm is None else [format_paper_with_pages(paper, max_chars=max_chars)]
 
+    chunk_results: list[tuple[ReaderOutput, dict]] = []
+    if len(chunks) > 1:
+        # Run front/back section chunks concurrently to cut Reader wall-clock time in half.
+        with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+            futures = [
+                pool.submit(
+                    invoke_structured,
+                    prompt=READER_PROMPT,
+                    schema=ReaderOutput,
+                    variables={"title": paper.title, "paper_data": wrap_paper_data(chunk_text)},
+                    temperature=0.1,
+                    llm=llm,
+                )
+                for chunk_text in chunks
+            ]
+            chunk_results = [f.result() for f in futures]
+    else:
+        chunk_results = [
+            invoke_structured(
+                prompt=READER_PROMPT,
+                schema=ReaderOutput,
+                variables={"title": paper.title, "paper_data": wrap_paper_data(chunks[0])},
+                temperature=0.1,
+                llm=llm,
+            )
+        ]
+
     merged: ReaderOutput | None = None
     total_prompt = 0
     total_completion = 0
-    total_elapsed = 0
+    max_elapsed = 0
     last_telemetry: dict = {}
 
-    for chunk_text in chunks:
-        parsed, telemetry = invoke_structured(
-            prompt=READER_PROMPT,
-            schema=ReaderOutput,
-            variables={"title": paper.title, "paper_data": wrap_paper_data(chunk_text)},
-            temperature=0.1,
-            llm=llm,
-        )
+    for parsed, telemetry in chunk_results:
         total_prompt += telemetry.get("prompt_tokens", 0)
         total_completion += telemetry.get("completion_tokens", 0)
-        total_elapsed += telemetry.get("elapsed_ms", 0)
+        max_elapsed = max(max_elapsed, telemetry.get("elapsed_ms", 0))
         last_telemetry = telemetry
         merged = parsed if merged is None else _merge_reader_outputs(merged, parsed)
 
@@ -122,7 +159,7 @@ def run_reader(state: dict, *, llm=None) -> dict:
     parsed = merged
     telemetry = {
         **last_telemetry,
-        "elapsed_ms": total_elapsed,
+        "elapsed_ms": max_elapsed,
         "prompt_tokens": total_prompt,
         "completion_tokens": total_completion,
         "total_tokens": total_prompt + total_completion,
@@ -156,6 +193,7 @@ def run_reader(state: dict, *, llm=None) -> dict:
                 "datasets": len(parsed.datasets),
                 "metrics": len(parsed.metrics),
                 "experiments_and_ablations": len(parsed.experiments_and_ablations),
+                "experimental_matrix": len(parsed.experimental_matrix),
                 "limitations": len(parsed.limitations),
                 "future_work": len(parsed.future_work),
                 "verified_quotes": total_verified,

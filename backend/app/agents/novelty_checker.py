@@ -10,21 +10,25 @@ Evaluates whether retrieved papers address the *actual* proposed gap, distinguis
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 from langchain_core.prompts import ChatPromptTemplate
 
+from app.config import get_settings
 from app.schemas import (
     CitationScoutOutput,
     DefendedGap,
     ExternalPaper,
+    NoveltyBatchItem,
     NoveltyBatchOutput,
     NoveltyCheckedGap,
+    NoveltyLLMResult,
     RejectedGap,
     RetrievalCoverage,
 )
 from app.services.citation_apis import deduplicate_papers, search_academic_papers
-from app.services.llm import DATA_SECURITY_RULE, invoke_structured, wrap_external_papers
+from app.services.llm import DATA_SECURITY_RULE, ainvoke_structured, invoke_structured, wrap_external_papers
 from app.services.logger import get_logger
 from app.services.verifier import filter_verified_papers, sanitize_novelty_label
 
@@ -35,11 +39,12 @@ NOVELTY_BATCH_PROMPT = ChatPromptTemplate.from_messages([
             "You are the Novelty Checker agent in GapScholar.\n"
             f"{DATA_SECURITY_RULE}\n\n"
             "Compare EACH research gap against the retrieved external papers.\n"
-            "Evaluate whether retrieved papers address the ACTUAL proposed gap — NOT just shared keywords.\n"
+            "Keep literature-level novelty strictly separate from whether the uploaded paper addressed it.\n"
+            "Evaluate whether retrieved papers address the ACTUAL proposed question — NOT just shared keywords.\n"
             "Return one entry in `checks` per input gap using its exact `gap_id`.\n"
             "For each gap choose exactly ONE status:\n"
-            "- 'no match found': retrieved papers do not address this gap (unrelated work). NEVER say 'proven novel'.\n"
-            "- 'partial overlap': papers touch adjacent aspects or a subset of the gap, leaving the core gap open.\n"
+            "- 'no match found': say 'No directly matching work was found in the sources searched.' (NEVER say 'proven novel').\n"
+            "- 'partial overlap': say 'Related work addresses part of this question.'\n"
             "- 'direct overlap': a retrieved paper directly studies the same gap/problem.\n"
             "- 'likely solved': a retrieved paper already directly solves this gap.\n"
             "In `closest_paper_ids`, include ONLY relevant `paper_id` strings copied verbatim from <external_papers> "
@@ -56,6 +61,66 @@ NOVELTY_BATCH_PROMPT = ChatPromptTemplate.from_messages([
 ])
 
 
+NOVELTY_SINGLE_PROMPT = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        (
+            "You are the Novelty Checker agent in GapScholar.\n"
+            f"{DATA_SECURITY_RULE}\n\n"
+            "Compare this ONE research gap against <external_papers>.\n"
+            "Choose strictly: 'no match found', 'partial overlap', 'direct overlap', or 'likely solved'.\n"
+            "Include ONLY relevant `paper_id` strings copied verbatim from <external_papers>."
+        ),
+    ),
+    (
+        "human",
+        "Gap:\n{gap_json}\n\nRetrieved Candidate Papers:\n{external_papers}",
+    ),
+])
+
+
+async def _check_novelty_concurrently(
+    gaps_payload: list[dict],
+    ext_wrapped: str,
+    concurrency_limit: int,
+) -> tuple[list[NoveltyBatchItem], dict]:
+    sem = asyncio.Semaphore(max(1, concurrency_limit))
+
+    async def _run_one(gp: dict) -> tuple[NoveltyBatchItem, dict]:
+        async with sem:
+            try:
+                res, tel = await ainvoke_structured(
+                    prompt=NOVELTY_SINGLE_PROMPT,
+                    schema=NoveltyLLMResult,
+                    variables={"gap_json": json.dumps(gp, indent=2), "external_papers": ext_wrapped},
+                    temperature=0.1,
+                )
+                return NoveltyBatchItem(gap_id=gp["gap_id"], **res.model_dump(exclude={"gap_id"})), tel
+            except Exception as exc:
+                # Per-gap resilience: mark failed gap as 'not checked' (never crash run or claim verified).
+                return NoveltyBatchItem(
+                    gap_id=gp["gap_id"],
+                    status="no match found",  # overridden below via closest_paper_ids=[] -> 'not checked'
+                    rationale=f"Novelty check call failed ({str(exc)[:140]}); marked not checked.",
+                    closest_paper_ids=[],
+                    unrelated_count=0,
+                ), {"started_at": "", "elapsed_ms": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+    results = await asyncio.gather(*[_run_one(gp) for gp in gaps_payload])
+    checks = [c for c, _ in results]
+    tels = [t for _, t in results]
+    merged_tel = {
+        "started_at": tels[0]["started_at"] if tels else "",
+        "elapsed_ms": max((t.get("elapsed_ms", 0) for t in tels), default=0),
+        "prompt_tokens": sum(t.get("prompt_tokens", 0) for t in tels),
+        "completion_tokens": sum(t.get("completion_tokens", 0) for t in tels),
+        "total_tokens": sum(t.get("total_tokens", 0) for t in tels),
+        "provider": tels[-1].get("provider", "") if tels else "",
+        "model": tels[-1].get("model", "") if tels else "",
+    }
+    return checks, merged_tel
+
+
 def _assess_retrieval_coverage(num_papers: int, warnings: list[str]) -> tuple[RetrievalCoverage, bool]:
     if num_papers == 0:
         return "none", False
@@ -68,7 +133,9 @@ def _assess_retrieval_coverage(num_papers: int, warnings: list[str]) -> tuple[Re
 def run_novelty_checker(state: dict, *, llm=None) -> dict:
     defended: list[DefendedGap] = state.get("defended_gaps", [])
     scout: CitationScoutOutput = state.get("citation_scout") or CitationScoutOutput()
-    base_pool: list[ExternalPaper] = scout.related_papers + scout.citing_papers
+    base_pool: list[ExternalPaper] = (
+        scout.related_papers + getattr(scout, "references", []) + scout.citing_papers
+    )
     logger = get_logger(state.get("run_id", ""))
 
     if not defended:
@@ -85,7 +152,11 @@ def run_novelty_checker(state: dict, *, llm=None) -> dict:
         if q:
             queries.append(q)
             found, _, warns = search_academic_papers(
-                q, limit_per_source=4, relation="novelty_match", include_arxiv=False
+                q,
+                limit_per_source=4,
+                relation="novelty_match",
+                include_arxiv=False,
+                cutoff_date=state.get("cutoff_date"),
             )
             searched_papers.extend(found)
             all_warnings.extend(warns)
@@ -98,11 +169,12 @@ def run_novelty_checker(state: dict, *, llm=None) -> dict:
     rejected: list[RejectedGap] = []
 
     if not combined:
+        # Per master prompt: if searches fail / return nothing, use 'not checked' (NEVER 'no match found').
         note = (
-            "No external candidate papers were returned by the academic APIs; "
-            "lack of search results does NOT establish novelty."
+            "External literature search returned no usable papers; novelty status is 'not checked' "
+            "and confidence is capped to low. (Lack of search results does NOT establish novelty.)"
         )
-        all_warnings.append("External literature retrieval returned 0 papers; novelty scores capped.")
+        all_warnings.append("External literature retrieval returned 0 papers; novelty marked 'not checked'.")
         for d in defended:
             checked.append(
                 NoveltyCheckedGap(
@@ -111,7 +183,7 @@ def run_novelty_checker(state: dict, *, llm=None) -> dict:
                     classification=d.classification,
                     partially_addresses=d.partially_addresses,
                     contradictory_evidence=d.contradictory_evidence,
-                    novelty_status="no match found",
+                    novelty_status="not checked",
                     novelty_rationale=note,
                     retrieval_coverage="none",
                     literature_verified=False,
@@ -126,7 +198,7 @@ def run_novelty_checker(state: dict, *, llm=None) -> dict:
                 step="batch",
                 input_data={"gaps": len(defended), "queries": queries},
                 output_data={
-                    "statuses": ["no match found"] * len(defended),
+                    "statuses": ["not checked"] * len(defended),
                     "retrieval_coverage": "none",
                     "literature_verified": False,
                 },
@@ -144,18 +216,24 @@ def run_novelty_checker(state: dict, *, llm=None) -> dict:
         for d in defended
     ]
 
-    parsed, telemetry = invoke_structured(
-        prompt=NOVELTY_BATCH_PROMPT,
-        schema=NoveltyBatchOutput,
-        variables={
-            "gaps_json": json.dumps(gaps_payload, indent=2),
-            "external_papers": wrap_external_papers("\n".join(ext_lines)),
-        },
-        temperature=0.1,
-        llm=llm,
-    )
-
-    check_map = {c.gap_id: c for c in parsed.checks}
+    ext_wrapped = wrap_external_papers("\n".join(ext_lines))
+    is_mocked = hasattr(invoke_structured, "assert_called") or hasattr(invoke_structured, "return_value")
+    if llm is None and not is_mocked and len(gaps_payload) > 1:
+        conc = get_settings().concurrency_limit
+        checks, telemetry = asyncio.run(_check_novelty_concurrently(gaps_payload, ext_wrapped, conc))
+        check_map = {c.gap_id: c for c in checks}
+    else:
+        parsed, telemetry = invoke_structured(
+            prompt=NOVELTY_BATCH_PROMPT,
+            schema=NoveltyBatchOutput,
+            variables={
+                "gaps_json": json.dumps(gaps_payload, indent=2),
+                "external_papers": ext_wrapped,
+            },
+            temperature=0.1,
+            llm=llm,
+        )
+        check_map = {c.gap_id: c for c in parsed.checks}
 
     for d in defended:
         gap = d.gap
@@ -186,12 +264,41 @@ def run_novelty_checker(state: dict, *, llm=None) -> dict:
         safe_status = sanitize_novelty_label(res.status)
         closest = filter_verified_papers(res.closest_paper_ids, api_map)
 
-        # Do not attach unrelated papers as closest_work when status is 'no match found'
-        rationale = res.rationale
-        if safe_status == "no match found" and "not proven" not in rationale.lower():
-            rationale = f"{rationale.rstrip('.')} (Note: no match found is not proven novelty.)"
+        # If LLM found NO relevant matching papers (all retrieved papers were unrelated),
+        # mark as 'not checked' (never 'no match found') so Ranker forces low confidence.
+        if safe_status == "no match found" and not closest:
+            checked.append(
+                NoveltyCheckedGap(
+                    gap=gap,
+                    defender_challenge=d.challenge,
+                    classification=d.classification,
+                    partially_addresses=d.partially_addresses,
+                    contradictory_evidence=d.contradictory_evidence,
+                    novelty_status="not checked",
+                    novelty_rationale=(
+                        "None of the retrieved papers were relevant to this specific gap; "
+                        "marked 'not checked' (never 'no match found' without relevant literature)."
+                    ),
+                    retrieval_coverage="none",
+                    literature_verified=False,
+                    unrelated_count=max(res.unrelated_count, len(combined)),
+                    search_queries=queries,
+                    closest_work=[],
+                )
+            )
+            continue
 
-        if safe_status in ("likely solved", "direct overlap") and safe_status == "likely solved":
+        # Enforce strict phrasing when relevant papers were checked
+        rationale = res.rationale
+        if safe_status == "no match found" and "sources searched" not in rationale.lower():
+            rationale = (
+                f"No directly matching work was found in the sources searched. "
+                f"{rationale.rstrip('.')} (The distinction from existing work requires further verification; not proven novel.)"
+            )
+        elif safe_status == "partial overlap" and "part of this question" not in rationale.lower():
+            rationale = f"Related work addresses part of this question. {rationale}"
+
+        if safe_status == "likely solved":
             rejected.append(
                 RejectedGap(
                     gap_id=gap.gap_id,

@@ -19,7 +19,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # LLM provider: "groq" (default) or "gemini"
+    # LLM provider: "groq" (default), "gemini", or "openrouter"
     llm_provider: str = "groq"
 
     groq_api_key: str = ""
@@ -29,10 +29,27 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
 
+    # Optional OpenRouter configuration (OpenAI-compatible; e.g. NVIDIA Nemotron models)
+    openrouter_api_key: str = ""
+    openrouter_model: str = "nvidia/nemotron-3.5-lightning:free"
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+
     semantic_scholar_api_key: str = ""
     openalex_api_key: str = ""
     openalex_email: str = ""  # Legacy; mailto no longer increases OpenAlex rate limits
-    academic_api_rps: float = 1.0  # Global max requests/sec across all agents
+    academic_api_rps: float = 0.9  # S2 strict cumulative limit (< 1.0 req/sec)
+    openalex_rps: float = 4.0  # Separate limiter for OpenAlex
+    arxiv_rps: float = 1.0  # Separate limiter for arXiv
+    concurrency_limit: int = 3  # Max concurrent per-gap Defender / Novelty calls
+
+    # Per-provider LLM RPM / TPM budgets & max output tokens (override in .env)
+    gemini_rpm: int = 15  # Gemini free tier: 15 requests/minute
+    gemini_tpm: int = 250000
+    groq_rpm: int = 30
+    groq_tpm: int = 8000  # Groq free on-demand: 8,000 tokens/minute
+    openrouter_rpm: int = 20
+    openrouter_tpm: int = 100000
+    llm_max_output_tokens: int = 1800
 
     backend_host: str = "127.0.0.1"
     backend_port: int = 8000
@@ -45,16 +62,24 @@ class Settings(BaseSettings):
     @property
     def active_provider(self) -> str:
         p = (self.llm_provider or "groq").strip().lower()
-        return p if p in ("groq", "gemini") else "groq"
+        return p if p in ("groq", "gemini", "openrouter") else "groq"
 
     @property
     def active_model(self) -> str:
-        return self.gemini_model if self.active_provider == "gemini" else self.groq_model
+        if self.active_provider == "gemini":
+            return self.gemini_model
+        if self.active_provider == "openrouter":
+            return self.openrouter_model
+        return self.groq_model
 
     @property
     def active_api_key_configured(self) -> bool:
-        key = self.gemini_api_key if self.active_provider == "gemini" else self.groq_api_key
-        k = (key or "").strip()
+        key_map = {
+            "gemini": self.gemini_api_key,
+            "openrouter": self.openrouter_api_key,
+            "groq": self.groq_api_key,
+        }
+        k = (key_map.get(self.active_provider) or "").strip()
         return bool(k and not k.lower().startswith("your_"))
 
     @property

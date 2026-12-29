@@ -75,8 +75,13 @@ def _calibrate_confidence(
     """Independently ensure confidence never outruns evidence quality or classification."""
     level = _CONF_ORDER.get(raw_conf, 1)
     verified_quotes = sum(1 for e in item.gap.evidence if e.verified)
-    if ev_score <= 2 or verified_quotes == 0 or item.classification == "unsupported":
-        level = min(level, 0)  # low
+    if (
+        ev_score <= 2
+        or verified_quotes == 0
+        or item.classification == "unsupported"
+        or item.novelty_status == "not checked"
+    ):
+        level = min(level, 0)  # low (required when novelty is not checked)
     elif (
         item.gap.is_hypothesis
         or verified_quotes < 2
@@ -115,11 +120,11 @@ def run_ranker(state: dict, *, llm=None) -> dict:
             )
         return {"final_gaps": []}
 
-    # 0. Hard-block any ALREADY_ADDRESSED or UNSUPPORTED gaps — Ranker may NEVER promote them.
+    # 0. Hard-block any ADDRESSED, ALREADY_ADDRESSED, UNSUPPORTED, or SCOPE_MISMATCH gaps.
     eligible: list[NoveltyCheckedGap] = []
     blocked_rejected: list[RejectedGap] = []
     for item in incoming:
-        if item.classification in ("already_addressed", "unsupported"):
+        if item.classification in ("addressed", "already_addressed", "unsupported", "scope_mismatch"):
             blocked_rejected.append(
                 RejectedGap(
                     gap_id=item.gap.gap_id,
@@ -225,6 +230,9 @@ def run_ranker(state: dict, *, llm=None) -> dict:
                 novelty_rationale=item.novelty_rationale,
                 closest_work=item.closest_work,
                 suggested_experiment=exp,
+                why_it_matters=item.gap.why_it_matters,
+                compute_needed=item.gap.compute_needed,
+                difficulty=item.gap.difficulty,
                 confidence=conf,
                 evidence_score=ev_s,
                 novelty_score=nov_s,
@@ -234,6 +242,7 @@ def run_ranker(state: dict, *, llm=None) -> dict:
                 revision_count=item.gap.revision_count,
                 origin=item.gap.origin,
                 capability_type=item.gap.capability_type,
+                output_type=item.gap.output_type,
                 is_hypothesis=item.gap.is_hypothesis,
                 retrieval_coverage=item.retrieval_coverage,
                 literature_verified=item.literature_verified,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -38,9 +39,53 @@ class RunLogger:
         self.t0 = time.perf_counter()
         self.metadata = _to_jsonable(metadata or {})
         self.entries: list[AgentLogEntry] = []
+        self.calls: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         settings = get_settings()
         self.path: Path = settings.logs_dir / f"{run_id}.json"
+
+    def log_call(
+        self,
+        *,
+        kind: str,
+        label: str,
+        provider: str,
+        model: str = "",
+        start_offset_ms: int,
+        end_offset_ms: int,
+        started_at: str,
+        ended_at: str,
+        elapsed_ms: int,
+        retries: int = 0,
+        rate_limit_wait_ms: int = 0,
+        cache_hit: bool = False,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        total_tokens: int = 0,
+        error: Optional[str] = None,
+    ) -> dict[str, Any]:
+        rec = {
+            "kind": kind,
+            "label": label,
+            "provider": provider,
+            "model": model,
+            "start_ms": start_offset_ms,
+            "end_ms": end_offset_ms,
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "elapsed_ms": elapsed_ms,
+            "retries": retries,
+            "rate_limit_wait_ms": rate_limit_wait_ms,
+            "cache_hit": cache_hit,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens or (prompt_tokens + completion_tokens),
+            "error": error,
+        }
+        with self._lock:
+            self.calls.append(rec)
+            self._flush_unlocked()
+        return rec
 
     def log_agent(
         self,
@@ -95,6 +140,7 @@ class RunLogger:
                 "total_tokens": sum(e.total_tokens for e in self.entries),
                 "metadata": self.metadata,
                 "agents": [e.model_dump() for e in self.entries],
+                "calls": list(self.calls),
             }
 
     def save(self) -> Path:
@@ -110,6 +156,7 @@ class RunLogger:
             "total_tokens": sum(e.total_tokens for e in self.entries),
             "metadata": self.metadata,
             "agents": [e.model_dump() for e in self.entries],
+            "calls": list(self.calls),
         }
         self.path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -117,9 +164,22 @@ class RunLogger:
 # Lightweight in-memory registry for active run loggers (no database required).
 _LOGGER_REGISTRY: dict[str, RunLogger] = {}
 _REG_LOCK = threading.Lock()
+_ACTIVE_LOGGER: ContextVar[Optional[RunLogger]] = ContextVar("_ACTIVE_LOGGER", default=None)
+
+
+def get_active_logger() -> Optional[RunLogger]:
+    """Return the logger for the current execution context (or the sole active logger if threaded)."""
+    lg = _ACTIVE_LOGGER.get()
+    if lg is not None:
+        return lg
+    with _REG_LOCK:
+        if len(_LOGGER_REGISTRY) == 1:
+            return next(iter(_LOGGER_REGISTRY.values()))
+        return None
 
 
 def register_logger(run_logger: RunLogger) -> None:
+    _ACTIVE_LOGGER.set(run_logger)
     with _REG_LOCK:
         _LOGGER_REGISTRY[run_logger.run_id] = run_logger
 
@@ -130,5 +190,8 @@ def get_logger(run_id: str) -> Optional[RunLogger]:
 
 
 def unregister_logger(run_id: str) -> None:
+    cur = _ACTIVE_LOGGER.get()
+    if cur is not None and cur.run_id == run_id:
+        _ACTIVE_LOGGER.set(None)
     with _REG_LOCK:
         _LOGGER_REGISTRY.pop(run_id, None)

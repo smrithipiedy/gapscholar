@@ -26,6 +26,7 @@ export default function App() {
   const [health, setHealth] = useState(null);
   const [file, setFile] = useState(null);
   const [url, setUrl] = useState("");
+  const [cutoffDate, setCutoffDate] = useState("");
   const [liveModel, setLiveModel] = useState({ state: "ready", model: "", provider: "" });
 
   const [running, setRunning] = useState(false);
@@ -33,6 +34,7 @@ export default function App() {
   const [error, setError] = useState("");
 
   const [agentStatuses, setAgentStatuses] = useState({});
+  const [activeAgents, setActiveAgents] = useState([]);
   const [activityLog, setActivityLog] = useState([]);
   const [result, setResult] = useState(null);
   const [baseline, setBaseline] = useState(null);
@@ -80,6 +82,7 @@ export default function App() {
     const fd = new FormData();
     if (file) fd.append("file", file);
     if (url.trim()) fd.append("url", url.trim());
+    if (cutoffDate) fd.append("cutoff_date", cutoffDate);
     return fd;
   }
 
@@ -95,6 +98,7 @@ export default function App() {
     setResult(null);
     setRunLog(null);
     setAgentStatuses({});
+    setActiveAgents(["reader"]);
     setActivityLog([]);
     setActiveTab("gaps");
 
@@ -138,9 +142,13 @@ export default function App() {
               model: payload.model || "",
               provider: payload.provider || "",
             });
+            const ing = payload.ingestion;
+            const ingNote = ing
+              ? ` [${ing.publisher}${ing.doi ? ` · DOI ${ing.doi}` : ""} · ${ing.source_type}${ing.oa_source ? ` via ${ing.oa_source}` : ""}]`
+              : "";
             setActivityLog((prev) => [
               ...prev,
-              `Started run ${payload.run_id} — "${payload.paper_title}" (${payload.num_pages} pages)`,
+              `Started run ${payload.run_id} — "${payload.paper_title}" (${payload.num_pages} pages)${ingNote}`,
             ]);
           } else if (eventName === "agent_update") {
             if (payload.model) {
@@ -154,12 +162,32 @@ export default function App() {
               ...prev,
               [payload.agent]: { status: payload.status, message: payload.message },
             }));
+            // Show overlapping parallel agents running together in real time.
+            setActiveAgents((prev) => {
+              const next = new Set(prev.filter((id) => id !== payload.agent));
+              if (payload.agent === "reader") {
+                next.add("planner");
+                next.add("citation_scout");
+              } else if (payload.agent === "dispatch_critics") {
+                next.add("critic");
+              } else if (payload.agent === "critic") {
+                next.add("defender");
+              } else if (payload.agent === "defender") {
+                next.add("novelty_checker");
+              } else if (payload.agent === "novelty_checker") {
+                next.add("ranker");
+              } else if (payload.agent === "ranker") {
+                next.clear();
+              }
+              return Array.from(next);
+            });
             setActivityLog((prev) => [
               ...prev,
               `[${payload.agent}] ${payload.message} (${payload.tokens} tokens, ${(payload.elapsed_ms / 1000).toFixed(1)}s)`,
             ]);
           } else if (eventName === "result") {
             setResult(payload);
+            setActiveAgents([]);
             const parts = (payload.model || "").split(":");
             setLiveModel({
               state: "ready",
@@ -294,26 +322,36 @@ export default function App() {
 
             <div>
               <label className="field-label" htmlFor="pdf-url">
-                Or paste PDF / arXiv link
+                Or paste research paper link (DOI, publisher page, arXiv, PMC, PDF)
               </label>
               <input
                 id="pdf-url"
                 type="url"
                 className="url-input"
-                placeholder="https://arxiv.org/abs/2401.12345"
+                placeholder="https://doi.org/10.xxxx/... or https://arxiv.org/abs/2401.12345"
                 value={url}
                 onChange={(e) => {
                   setUrl(e.target.value);
                   if (e.target.value) setFile(null);
                 }}
               />
-              <p className="form-hint">Public http(s) only. arXiv /abs/ links auto-convert to /pdf/.</p>
+              <p className="form-hint">
+                Detects publisher &amp; DOI, checks full-text HTML/XML, looks for authorized open-access copies, or falls back to PDF. Restricted papers prompt for an authorized upload.
+              </p>
             </div>
           </div>
 
           <div className="controls-row">
-            <div className="form-hint" style={{ margin: 0 }}>
-              Automatic provider fallback enabled (Groq ↔ Gemini).
+            <div className="mode-select">
+              <label htmlFor="cutoff-date"><strong>Cutoff date (optional):</strong></label>
+              <input
+                id="cutoff-date"
+                type="date"
+                className="url-input"
+                style={{ width: "auto", padding: "5px 8px", fontSize: "0.84rem" }}
+                value={cutoffDate}
+                onChange={(e) => setCutoffDate(e.target.value)}
+              />
             </div>
 
             <div className="btn-group">
@@ -356,11 +394,12 @@ export default function App() {
           <div className="pipeline-steps">
             {PIPELINE_AGENTS.map((a) => {
               const info = agentStatuses[a.id];
-              const cls = info ? "done" : running ? "active" : "";
+              const isActive = running && activeAgents.includes(a.id) && !info;
+              const cls = info ? "done" : isActive ? "active" : "";
               return (
                 <div key={a.id} className={`step-chip ${cls}`}>
                   <strong>{a.label}</strong>
-                  <span>{info ? "Done" : running ? "Waiting..." : "Idle"}</span>
+                  <span>{info ? "Done" : isActive ? "Running..." : running ? "Waiting..." : "Idle"}</span>
                 </div>
               );
             })}
@@ -422,6 +461,18 @@ export default function App() {
               type="button"
               role="tab"
               className="tab-btn"
+              aria-selected={activeTab === "papers"}
+              onClick={() => setActiveTab("papers")}
+            >
+              Related Papers (
+              {(result?.citation_scout?.related_papers?.length ?? 0) +
+                (result?.citation_scout?.citing_papers?.length ?? 0)}
+              )
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tab-btn"
               aria-selected={activeTab === "baseline"}
               onClick={() => setActiveTab("baseline")}
             >
@@ -453,6 +504,15 @@ export default function App() {
                         {gap.title}
                       </h3>
                       <div className="badges">
+                        {gap.output_type && (
+                          <span className="badge">
+                            {gap.output_type === "improvement_opportunity"
+                              ? "Improvement"
+                              : gap.output_type === "research_hypothesis"
+                              ? "Hypothesis"
+                              : "Research Gap"}
+                          </span>
+                        )}
                         <span className="badge">{gap.lens_name}</span>
                         <span className={`badge ${noveltyBadgeClass(gap.novelty_status)}`}>
                           Novelty: {gap.novelty_status}
@@ -469,6 +529,12 @@ export default function App() {
                     <div className="gap-section">
                       <strong>Problem:</strong> {gap.problem}
                     </div>
+
+                    {gap.why_it_matters && (
+                      <div className="gap-section">
+                        <strong>Why it matters:</strong> {gap.why_it_matters}
+                      </div>
+                    )}
 
                     <div className="gap-section">
                       <strong>Evidence (code-verified):</strong>
@@ -515,6 +581,13 @@ export default function App() {
 
                     <div className="gap-section">
                       <strong>Suggested experiment:</strong> {gap.suggested_experiment}
+                      {(gap.compute_needed || gap.difficulty) && (
+                        <div className="form-hint" style={{ marginTop: 4 }}>
+                          {gap.compute_needed ? `Compute: ${gap.compute_needed}` : ""}
+                          {gap.compute_needed && gap.difficulty ? " · " : ""}
+                          {gap.difficulty ? `Difficulty: ${gap.difficulty}` : ""}
+                        </div>
+                      )}
                     </div>
 
                     <div className="scores-row">
@@ -560,6 +633,36 @@ export default function App() {
                   </details>
                 ))
               )}
+            </div>
+          )}
+
+          {activeTab === "papers" && (
+            <div role="tabpanel">
+              {(() => {
+                const papers = [
+                  ...(result?.citation_scout?.related_papers || []),
+                  ...(result?.citation_scout?.citing_papers || []),
+                ];
+                if (!papers.length) {
+                  return <p style={{ color: "var(--text-muted)" }}>No related papers retrieved yet.</p>;
+                }
+                return (
+                  <ul className="citation-list">
+                    {papers.map((p) => (
+                      <li key={p.paper_id} style={{ marginBottom: 8 }}>
+                        {p.url ? (
+                          <a href={p.url} target="_blank" rel="noreferrer">{p.title}</a>
+                        ) : (
+                          p.title
+                        )}
+                        {p.publication_date || p.year ? ` (${p.publication_date || p.year})` : ""} ·{" "}
+                        <span className="badge">{p.relation}</span>{" "}
+                        <span className="badge">{p.source_api}</span>
+                      </li>
+                    ))}
+                  </ul>
+                );
+              })()}
             </div>
           )}
 

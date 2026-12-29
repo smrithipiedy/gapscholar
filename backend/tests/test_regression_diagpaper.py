@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -209,7 +209,12 @@ def test_diagpaper_defender_rejects_claims_contradicted_by_correlation_and_human
             ),
         ]
     )
-    with patch.object(defender, "invoke_structured", return_value=(fake_def, _tel())):
+    def _fake_def_dispatch(*, variables, **kwargs):
+        gid = __import__("json").loads(variables["gap_json"])["gap_id"]
+        by_id = {r.gap_id: r for r in fake_def.reviews}
+        return by_id[gid], _tel()
+
+    with patch.object(defender, "ainvoke_structured", new=AsyncMock(side_effect=_fake_def_dispatch)):
         res = defender.run_defender({
             "run_id": "diag-def",
             "paper": paper,
@@ -319,7 +324,7 @@ def test_diagpaper_empty_retrieval_caps_novelty_and_confidence():
         })
 
     checked_item: NoveltyCheckedGap = nov_res["novelty_gaps"][0]
-    assert checked_item.novelty_status == "no match found"
+    assert checked_item.novelty_status == "not checked"
     assert checked_item.retrieval_coverage == "none"
     assert checked_item.literature_verified is False
     assert "does not establish novelty" in checked_item.novelty_rationale.lower()
@@ -420,8 +425,13 @@ def test_diagpaper_prioritizer_correlation_vs_ranking_stability_and_rebuttal_cla
             ),
         ]
     )
+    def _fake_def_cls(*, variables, **kwargs):
+        gid = __import__("json").loads(variables["gap_json"])["gap_id"]
+        by_id = {r.gap_id: r for r in fake_def.reviews}
+        return by_id[gid], _tel()
+
     # With revision_count=0, PARTIALLY_EVALUATED triggers ONE rewrite to narrow the gap.
-    with patch.object(defender, "invoke_structured", return_value=(fake_def, _tel())):
+    with patch.object(defender, "ainvoke_structured", new=AsyncMock(side_effect=_fake_def_cls)):
         res = defender.run_defender({
             "run_id": "diag-cls",
             "paper": paper,
@@ -436,10 +446,7 @@ def test_diagpaper_prioritizer_correlation_vs_ranking_stability_and_rebuttal_cla
     # After 1 revision (revision_count=1), narrowed PARTIALLY_EVALUATED gaps survive cleanly.
     g_rank_stab_r1 = g_rank_stab.model_copy(update={"revision_count": 1})
     g_rebuttal_cat_r1 = g_rebuttal_cat.model_copy(update={"revision_count": 1})
-    fake_def_r1 = DefenderBatchOutput(
-        reviews=[r for r in fake_def.reviews if r.gap_id in ("g-rank-stab", "g-rebuttal-cat")]
-    )
-    with patch.object(defender, "invoke_structured", return_value=(fake_def_r1, _tel())):
+    with patch.object(defender, "ainvoke_structured", new=AsyncMock(side_effect=_fake_def_cls)):
         res_r1 = defender.run_defender({
             "run_id": "diag-cls-r1",
             "paper": paper,

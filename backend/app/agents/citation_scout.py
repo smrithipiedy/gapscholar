@@ -1,7 +1,10 @@
-"""Agent 3: Citation Scout — fetches related and citing papers from academic APIs.
+"""Agent 3: Citation Scout — fetches related, reference, and citing papers from academic APIs.
 
-Uses Semantic Scholar as primary, OpenAlex as automatic fallback, and arXiv for
-additional preprints. All requests are disk-cached and retried with exponential backoff.
+- Uses Semantic Scholar primary (with optional x-api-key), OpenAlex fallback, and arXiv.
+- Excludes the input paper itself (by arXiv ID or normalized title).
+- Fetches the input paper's references when a Semantic Scholar match is found.
+- Filters out irrelevant candidates by comparing abstracts against the input paper profile.
+- Logs exactly why every retrieved paper was kept or dropped in `filtering_log`.
 """
 
 from __future__ import annotations
@@ -14,31 +17,130 @@ from app.schemas import CitationScoutOutput, ExternalPaper, ParsedPaper, ReaderO
 from app.services.citation_apis import (
     deduplicate_papers,
     fetch_s2_citing_papers,
+    fetch_s2_references,
+    filter_papers_by_cutoff,
     search_academic_papers,
 )
 from app.services.logger import get_logger
 
+_REL_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+    "have", "has", "had", "not", "but", "they", "their", "them", "only", "also",
+    "into", "over", "under", "more", "less", "very", "such", "when", "where",
+    "which", "while", "about", "does", "did", "can", "could", "may", "might",
+    "using", "based", "across", "paper", "method", "model", "models", "approach",
+    "propose", "proposed", "show", "results", "data", "system", "task", "tasks",
+    "new", "novel", "via", "towards", "through", "between", "study", "analysis",
+})
+
+
+def _norm_title(title: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (title or "").lower())
+
+
+def _extract_arxiv_id(source: str) -> str:
+    m = re.search(r"arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5})(?:v\d+)?", source or "", re.IGNORECASE)
+    return m.group(1) if m else ""
+
+
+def _keywords(text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z]{4,}", (text or "").lower())
+        if tok not in _REL_STOPWORDS
+    }
+
+
+def _abstract_relevance_score(input_kw: set[str], paper: ExternalPaper) -> tuple[float, int]:
+    """Compare candidate title+abstract keywords against input paper profile keywords."""
+    cand_kw = _keywords(f"{paper.title} {paper.abstract}")
+    if not input_kw or not cand_kw:
+        return 0.0, 0
+    overlap = len(input_kw & cand_kw)
+    score = overlap / max(1, min(len(input_kw), 25))
+    return round(score, 3), overlap
+
+
+def _is_input_paper(candidate: ExternalPaper, input_title_norm: str, input_arxiv_id: str) -> bool:
+    if input_arxiv_id and candidate.arxiv_id and candidate.arxiv_id.startswith(input_arxiv_id):
+        return True
+    cand_norm = _norm_title(candidate.title)
+    if input_title_norm and cand_norm:
+        if cand_norm == input_title_norm:
+            return True
+        if len(input_title_norm) >= 20 and (input_title_norm in cand_norm or cand_norm in input_title_norm):
+            return True
+    return False
+
+
+def _filter_and_log(
+    candidates: list[ExternalPaper],
+    *,
+    input_title: str,
+    input_arxiv_id: str,
+    input_kw: set[str],
+    min_overlap: int = 2,
+) -> tuple[list[ExternalPaper], list[dict]]:
+    input_title_norm = _norm_title(input_title)
+    kept: list[ExternalPaper] = []
+    audit: list[dict] = []
+
+    for p in candidates:
+        if _is_input_paper(p, input_title_norm, input_arxiv_id):
+            audit.append({
+                "paper_id": p.paper_id,
+                "title": p.title[:100],
+                "relation": p.relation,
+                "source_api": p.source_api,
+                "action": "dropped",
+                "reason": "excluded input paper itself",
+            })
+            continue
+
+        score, overlap = _abstract_relevance_score(input_kw, p)
+        if not p.abstract and overlap < 2:
+            audit.append({
+                "paper_id": p.paper_id,
+                "title": p.title[:100],
+                "relation": p.relation,
+                "source_api": p.source_api,
+                "action": "dropped",
+                "reason": f"missing abstract and low title overlap ({overlap})",
+                "score": score,
+            })
+            continue
+
+        if overlap < min_overlap:
+            audit.append({
+                "paper_id": p.paper_id,
+                "title": p.title[:100],
+                "relation": p.relation,
+                "source_api": p.source_api,
+                "action": "dropped",
+                "reason": f"irrelevant abstract (keyword overlap={overlap} < {min_overlap})",
+                "score": score,
+            })
+            continue
+
+        kept.append(p)
+        audit.append({
+            "paper_id": p.paper_id,
+            "title": p.title[:100],
+            "relation": p.relation,
+            "source_api": p.source_api,
+            "action": "kept",
+            "reason": f"relevant abstract (keyword overlap={overlap}, score={score})",
+            "score": score,
+        })
+
+    return kept, audit
+
 
 def _build_queries(paper: ParsedPaper, reader: ReaderOutput) -> list[str]:
     title_clean = re.sub(r"\s+", " ", (reader.title or paper.title or "")).strip()
-    queries: list[str] = []
     if title_clean:
-        # Strip trailing punctuation/subtitles if overly long
-        queries.append(title_clean[:120])
-
-    # Build a short topical query from key method/dataset phrases
-    topic_bits = []
-    if reader.method:
-        topic_bits.append(reader.method[0].text)
-    if reader.datasets:
-        topic_bits.append(reader.datasets[0].text)
-    if topic_bits:
-        topic_query = " ".join(topic_bits)[:100]
-        if topic_query.lower() != title_clean.lower():
-            queries.append(topic_query)
-
-    # Single focused query keeps Citation Scout fast (~2-4s) while still searching S2 -> OpenAlex -> arXiv.
-    return queries[:1]
+        return [title_clean[:120]]
+    return []
 
 
 def run_citation_scout(state: dict) -> dict:
@@ -47,55 +149,82 @@ def run_citation_scout(state: dict) -> dict:
 
     paper: ParsedPaper = state["paper"]
     reader: ReaderOutput = state["reader_output"]
+    cutoff_date: str | None = state.get("cutoff_date")
     queries = _build_queries(paper, reader)
 
-    all_related: list[ExternalPaper] = []
-    all_citing: list[ExternalPaper] = []
+    input_title = reader.title or paper.title or ""
+    input_arxiv_id = _extract_arxiv_id(paper.source)
+    input_profile_text = " ".join([
+        input_title,
+        reader.summary,
+        reader.research_problem,
+        *[c.text for c in reader.claims[:4]],
+        *[m.text for m in reader.method[:4]],
+    ])
+    input_kw = _keywords(input_profile_text)
+
+    raw_related: list[ExternalPaper] = []
+    raw_references: list[ExternalPaper] = []
+    raw_citing: list[ExternalPaper] = []
     sources_used: list[str] = []
     warnings: list[str] = []
 
     # 1. Search related papers via Semantic Scholar -> OpenAlex fallback -> arXiv
     for q in queries:
         found, sources, warns = search_academic_papers(
-            q, limit_per_source=5, relation="related", include_arxiv=True
+            q, limit_per_source=6, relation="related", include_arxiv=True, cutoff_date=cutoff_date
         )
-        all_related.extend(found)
+        raw_related.extend(found)
         sources_used.extend(sources)
         warnings.extend(warns)
 
-    all_related = deduplicate_papers(all_related)
+    raw_related = deduplicate_papers(raw_related)
 
-    # 2. If we found a Semantic Scholar paper ID matching the title, fetch citing papers too
-    s2_candidates = [p for p in all_related if p.source_api == "semantic_scholar"]
-    if s2_candidates:
-        target_id = s2_candidates[0].paper_id
+    # 2. Identify the input paper in Semantic Scholar (for fetching its REFERENCES & CITING papers)
+    target_s2_id = ""
+    input_norm = _norm_title(input_title)
+    for p in raw_related:
+        if p.source_api == "semantic_scholar" and _is_input_paper(p, input_norm, input_arxiv_id):
+            target_s2_id = p.paper_id
+            break
+    if not target_s2_id:
+        for p in raw_related:
+            if p.source_api == "semantic_scholar":
+                target_s2_id = p.paper_id
+                break
+
+    if target_s2_id:
         try:
-            citing = fetch_s2_citing_papers(target_id, limit=6)
-            all_citing.extend(citing)
+            refs = fetch_s2_references(target_s2_id, limit=8)
+            raw_references.extend(filter_papers_by_cutoff(refs, cutoff_date))
+        except Exception as exc:
+            warnings.append(f"Could not fetch references from Semantic Scholar ({exc}).")
+        try:
+            citing = fetch_s2_citing_papers(target_s2_id, limit=6)
+            raw_citing.extend(filter_papers_by_cutoff(citing, cutoff_date))
         except Exception as exc:
             warnings.append(f"Could not fetch citing papers from Semantic Scholar ({exc}).")
 
-    # 3. Also run a lightweight OpenAlex/arXiv follow-up query if no citing papers were returned
-    if not all_citing and queries:
-        follow_q = f"{queries[0][:80]} benchmark evaluation"
-        extra, extra_sources, extra_warns = search_academic_papers(
-            follow_q, limit_per_source=4, relation="citing", include_arxiv=False
-        )
-        existing_ids = {p.paper_id for p in all_related}
-        all_citing.extend([p for p in extra if p.paper_id not in existing_ids])
-        sources_used.extend(extra_sources)
-        warnings.extend(extra_warns)
+    # 3. Exclude input paper itself + filter irrelevant papers by comparing abstracts
+    all_raw = deduplicate_papers(raw_related + raw_references + raw_citing)
+    kept_all, filtering_log = _filter_and_log(
+        all_raw,
+        input_title=input_title,
+        input_arxiv_id=input_arxiv_id,
+        input_kw=input_kw,
+    )
 
-    all_citing = deduplicate_papers(all_citing)[:8]
-    # Keep paper pool compact and clean for downstream LLM prompts
-    related_ids = {p.paper_id for p in all_citing}
-    all_related = [p for p in all_related if p.paper_id not in related_ids][:10]
+    related_papers = [p for p in kept_all if p.relation == "related"][:10]
+    references = [p for p in kept_all if p.relation == "reference"][:8]
+    citing_papers = [p for p in kept_all if p.relation == "citing"][:8]
 
     output = CitationScoutOutput(
         queries_used=queries,
         sources_used=list(dict.fromkeys(sources_used)),
-        related_papers=all_related,
-        citing_papers=all_citing,
+        related_papers=related_papers,
+        references=references,
+        citing_papers=citing_papers,
+        filtering_log=filtering_log,
         warnings=warnings,
     )
 
@@ -107,16 +236,16 @@ def run_citation_scout(state: dict) -> dict:
             step="search",
             started_at=started_at,
             elapsed_ms=elapsed_ms,
-            input_data={"queries": queries},
+            input_data={"queries": queries, "input_arxiv_id": input_arxiv_id},
             output_data={
                 "sources_used": output.sources_used,
-                "related_count": len(output.related_papers),
-                "citing_count": len(output.citing_papers),
+                "related_count": len(related_papers),
+                "reference_count": len(references),
+                "citing_count": len(citing_papers),
+                "dropped_count": sum(1 for x in filtering_log if x["action"] == "dropped"),
+                "filtering_log": filtering_log,
                 "warnings": warnings,
             },
         )
 
-    return {
-        "citation_scout": output,
-        "warnings": warnings,
-    }
+    return {"citation_scout": output, "warnings": warnings}

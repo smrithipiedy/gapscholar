@@ -1,19 +1,24 @@
-"""Agent 5: Defender — challenges candidate gaps against the ENTIRE paper.
+"""Agent 5: Defender — evidence-driven validation & candidate reformulation.
 
-Batches all candidate gaps for the current pass into ONE structured LLM call
-so the paper text is sent once instead of N times (low latency & TPM savings).
-
-Checks performed on every gap:
-- Cross-checks experiments, ablations, results, human evaluations, correlation
-  analyses, and limitations across the ENTIRE paper (not just the cited quote).
-- Distinguishes between an *untested capability* and a *missing capability*.
-- Rejects claims contradicted by or already addressed in the paper.
-- Requires evidence supporting the actual research gap, not just context.
+Batches all candidate gaps for the current pass into ONE structured LLM call.
+Core anti-false-negative principles:
+- Related evidence is NOT equivalent to answering the proposed research question.
+- Never reject a candidate merely because a topic is mentioned, a related feature
+  exists, a benchmark is diverse ("implicit coverage"), or a standard harness is used.
+- To mark `addressed` / `already_addressed`, Defender MUST supply concrete paper
+  evidence (`defense_quote` + `defense_page`) showing the same question was investigated.
+- `partially_addressed` / `partially_evaluated` candidates are reformulated into a
+  narrower unanswered question and sent for ONE revision pass rather than dropped.
+- Includes a zero-gap recovery check: if all candidates would be eliminated on pass 0
+  without verified contradictory evidence, revisit the strongest grounded candidate(s)
+  for one narrow reformulation rather than returning zero falsely.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+from typing import Optional
 
 from langchain_core.prompts import ChatPromptTemplate
 
@@ -21,13 +26,17 @@ from app.config import get_settings
 from app.schemas import (
     CandidateGap,
     DefendedGap,
+    DefenderBatchItem,
     DefenderBatchOutput,
+    DefenderLLMResult,
+    EvidenceItem,
     ParsedPaper,
     ReaderOutput,
     RejectedGap,
 )
 from app.services.llm import (
     DATA_SECURITY_RULE,
+    ainvoke_structured,
     get_effective_max_chars,
     invoke_structured,
     wrap_paper_data,
@@ -40,38 +49,41 @@ DEFENDER_BATCH_PROMPT = ChatPromptTemplate.from_messages([
     (
         "system",
         (
-            "You are the Defender agent in GapScholar, acting as the paper's rigorous advocate.\n"
+            "You are the Defender agent in GapScholar — a rigorous, fair scientific peer reviewer.\n"
             f"{DATA_SECURITY_RULE}\n\n"
-            "Cross-check EACH proposed gap against the paper's complete methodology, experiments, ablations, "
-            "results, correlation analyses, human evaluations, case studies, retention statistics, error analyses, "
-            "limitations, and future work — NOT just the gap's cited quote.\n\n"
-            "First classify EACH gap (`classification`) as exactly one of:\n"
-            "- 'not_evaluated': genuine capability or dimension with no relevant experiment.\n"
-            "- 'partially_evaluated': related/narrower experiment exists (note it in `partially_addresses`), "
-            "leaving a specific sub-question untested (e.g., correlation exists but ranking stability under "
-            "upstream LLM variance is untested; overall rebuttal ablation exists but category-wise error-correction "
-            "is untested; cross-benchmark tested but cross-LLM or cross-domain untested).\n"
-            "- 'methodological_limitation': structural design or modeling assumption limiting the approach.\n"
-            "- 'already_addressed': sufficiently covered or contradicted by existing experiments/analyses.\n"
-            "- 'unsupported': quote is merely intro/motivation/context and does not support the actual gap.\n\n"
-            "Strict evaluation rules:\n"
-            "1. Return one entry in `reviews` per input gap using its exact `gap_id`.\n"
-            "2. Reject (`verdict='rejected'`, `classification='already_addressed'`) any broad claim that a "
-            "module, correlation, ablation, or human evaluation was 'never evaluated' when experiments exist.\n"
+            "Cross-check EACH candidate against the paper's Experimental Coverage Matrix, verified "
+            "facts digest, methodology, ablations, tables, results, human evaluations, error analyses, "
+            "limitations, and future work.\n\n"
+            "Classify EACH gap (`classification`) strictly as one of:\n"
+            "- 'addressed' (or 'already_addressed'): the SAME underlying research question was "
+            "empirically investigated under comparable conditions (MUST supply exact `defense_quote` + `defense_page`).\n"
+            "- 'partially_addressed' (or 'partially_evaluated'): the paper investigates part of the question "
+            "(cite it in `partially_addresses`), but important conditions, variables, or dimensions remain "
+            "unresolved. Provide a narrower `reformulated_question` focusing ONLY on what remains unanswered.\n"
+            "- 'related_but_not_evaluated': the paper discusses/uses the concept, feature, or benchmark, "
+            "but does NOT empirically test the proposed question. Preserve when scientifically meaningful.\n"
+            "- 'not_evaluated': the relevant question is outside existing experiments and analysis.\n"
+            "- 'methodological_limitation': directly evidenced design/modeling weakness with clear consequence.\n"
+            "- 'unsupported': relies on an incorrect interpretation or intro/motivation quote only.\n"
+            "- 'scope_mismatch': does not meaningfully extend the paper's research objective.\n\n"
+            "ANTI-FALSE-NEGATIVE RULES:\n"
+            "1. NEVER reject a candidate using vague excuses like 'the paper already discusses this', "
+            "'implicitly covered by the benchmark', 'related feature exists', or 'uses the standard harness'.\n"
+            "2. Mentioning a concept ≠ experimentally testing it. Always search the ENTIRE paper — "
+            "especially experiments, ablations, and tables — before claiming something wasn't tested. "
+            "Using N repositories ≠ testing unseen non-standard repository structures. Having a general "
+            "ablation ≠ answering a metric- or complexity-stratified question.\n"
             "3. Distinguish missing evaluation from missing functionality (`contradiction_type='untested_not_missing'`).\n"
-            "4. Distinguish cross-LLM, cross-benchmark, and cross-domain generalization — do not conflate them.\n"
-            "5. Reject introductory motivation statements used as proof of missing experiments "
-            "(`classification='unsupported'`, `contradiction_type='weak_evidence_context_only'`).\n"
-            "6. If `revision_count >= 1`, do NOT return `'revise'` — choose `'survives'` or `'rejected'`.\n"
-            "7. If you cite a counter-quote, copy it verbatim and set the exact 1-indexed `defense_page`."
+            "4. Distinguish cross-LLM, cross-benchmark, and cross-domain generalization.\n"
+            "5. If `revision_count >= 1`, do NOT return `'revise'` — choose `'survives'` or `'rejected'`.\n"
+            "6. If you cite `defense_quote`, copy it verbatim and set the exact 1-indexed `defense_page`."
         ),
     ),
     (
         "human",
         (
-            "Verified paper facts digest (claims, method, datasets, metrics, limitations, future work):\n"
-            "{facts_digest}\n\n"
-            "Candidate Gaps to stress-test (with full-paper Python-located evidence hits):\n{gaps_json}\n\n"
+            "Structured research profile & Experimental Coverage Matrix:\n{facts_digest}\n\n"
+            "Candidate Gaps to validate (with full-paper Python-located evidence hits):\n{gaps_json}\n\n"
             "Full / prioritized paper text with page markers:\n{paper_data}"
         ),
     ),
@@ -82,6 +94,18 @@ def _build_facts_digest(reader: ReaderOutput | None) -> str:
     if reader is None:
         return "(No Reader digest provided.)"
     lines: list[str] = []
+    if reader.research_problem:
+        lines.append(f"Research problem: {reader.research_problem}")
+    if reader.assumptions:
+        lines.append("Assumptions: " + "; ".join(reader.assumptions[:5]))
+    if reader.baselines:
+        lines.append("Baselines: " + "; ".join(reader.baselines[:6]))
+    for row in reader.experimental_matrix[:10]:
+        lines.append(
+            f"- [Matrix p.{row.evidence_page} {row.evidence_ref}] Q: {row.research_question} | "
+            f"Vars: {row.variables} | Pop: {row.population} | Metrics: {row.metrics} | "
+            f"Establishes: {row.findings} | NOT established: {row.not_established}"
+        )
     for label, field in (
         ("Claim", reader.claims),
         ("Method", reader.method),
@@ -94,6 +118,99 @@ def _build_facts_digest(reader: ReaderOutput | None) -> str:
         for f in field[:6]:
             lines.append(f"- [{label}, p.{f.page}] {f.text}")
     return "\n".join(lines) if lines else "(Empty digest.)"
+
+
+def _is_addressed_class(cls: str) -> bool:
+    return cls in ("addressed", "already_addressed")
+
+
+def _is_partial_class(cls: str) -> bool:
+    return cls in ("partially_addressed", "partially_evaluated")
+
+
+DEFENDER_SINGLE_PROMPT = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        (
+            "You are the Defender agent in GapScholar — a rigorous, fair scientific peer reviewer.\n"
+            f"{DATA_SECURITY_RULE}\n\n"
+            "Cross-check this ONE candidate gap against the paper's Experimental Coverage Matrix, verified "
+            "facts digest, methodology, ablations, tables, results, human evaluations, error analyses, "
+            "and limitations.\n"
+            "Classify strictly as: 'addressed'/'already_addressed' (MUST supply exact `defense_quote` + `defense_page`), "
+            "'partially_addressed'/'partially_evaluated' (provide narrower `reformulated_question`), "
+            "'related_but_not_evaluated', 'not_evaluated', 'methodological_limitation', 'unsupported', or 'scope_mismatch'.\n"
+            "NEVER reject using vague excuses like 'implicitly covered by the benchmark' or 'discusses this'.\n"
+            "Keep `challenge` and `partially_addresses` concise (1-2 sentences each)."
+        ),
+    ),
+    (
+        "human",
+        (
+            "Structured research profile & Experimental Coverage Matrix:\n{facts_digest}\n\n"
+            "Candidate Gap (with full-paper Python-located hits):\n{gap_json}\n\n"
+            "Full / prioritized paper text:\n{paper_data}"
+        ),
+    ),
+])
+
+
+async def _defend_gaps_concurrently(
+    gaps_payload: list[dict],
+    facts_digest_wrapped: str,
+    paper_data_wrapped: str,
+    concurrency_limit: int,
+) -> tuple[list[DefenderBatchItem], dict]:
+    sem = asyncio.Semaphore(max(1, concurrency_limit))
+
+    async def _run_one(gp: dict) -> tuple[DefenderBatchItem, dict, Optional[str]]:
+        async with sem:
+            # Scope Defender to ONLY the passages relevant to THIS gap (searched across ALL pages
+            # including tables/ablations/limitations) instead of sending the whole 26k-char paper.
+            hits = gp.get("full_paper_hits") or []
+            passages_text = "\n\n".join(
+                f"[Page {h['page']}]\n{h['snippet']}" for h in hits
+            ) or "(No direct keyword passage hits found; rely on structured facts digest and cited quotes.)"
+            try:
+                res, tel = await ainvoke_structured(
+                    prompt=DEFENDER_SINGLE_PROMPT,
+                    schema=DefenderLLMResult,
+                    variables={
+                        "facts_digest": facts_digest_wrapped,
+                        "gap_json": json.dumps(
+                            {k: v for k, v in gp.items() if k != "full_paper_hits"},
+                            indent=2,
+                        ),
+                        "paper_data": wrap_paper_data(passages_text),
+                    },
+                    temperature=0.1,
+                )
+                return DefenderBatchItem(gap_id=gp["gap_id"], **res.model_dump(exclude={"gap_id"})), tel, None
+            except Exception as exc:
+                # If ONE gap's call fails, continue the run and mark it not_evaluated (never verified).
+                fallback_item = DefenderBatchItem(
+                    gap_id=gp["gap_id"],
+                    verdict="survives",
+                    classification="not_evaluated",
+                    challenge=f"Defender check failed ({str(exc)[:140]}); marked unverified / low confidence.",
+                )
+                return fallback_item, {"started_at": "", "elapsed_ms": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}, str(exc)[:180]
+
+    results = await asyncio.gather(*[_run_one(gp) for gp in gaps_payload])
+    reviews = [r for r, _, _ in results]
+    tels = [t for _, t, _ in results]
+    errors = [e for _, _, e in results if e]
+    merged_tel = {
+        "started_at": next((t["started_at"] for t in tels if t.get("started_at")), ""),
+        "elapsed_ms": max((t.get("elapsed_ms", 0) for t in tels), default=0),
+        "prompt_tokens": sum(t.get("prompt_tokens", 0) for t in tels),
+        "completion_tokens": sum(t.get("completion_tokens", 0) for t in tels),
+        "total_tokens": sum(t.get("total_tokens", 0) for t in tels),
+        "provider": next((t.get("provider", "") for t in reversed(tels) if t.get("provider")), ""),
+        "model": next((t.get("model", "") for t in reversed(tels) if t.get("model")), ""),
+        "gap_errors": errors,
+    }
+    return reviews, merged_tel
 
 
 def run_defender(state: dict, *, llm=None) -> dict:
@@ -116,9 +233,6 @@ def run_defender(state: dict, *, llm=None) -> dict:
     if not gaps_to_review:
         return {"defended_gaps": [], "gaps_to_revise": [], "rejected_gaps": []}
 
-    # Give Defender the largest context budget available for the active provider,
-    # PLUS deterministic full-paper snippet hits for every gap so tables/ablations on
-    # ANY page are never missed even if the excerpt is truncated.
     paper_text = format_paper_with_pages(paper, max_chars=get_effective_max_chars("defender"))
     gaps_payload = [
         {
@@ -126,34 +240,52 @@ def run_defender(state: dict, *, llm=None) -> dict:
             "revision_count": g.revision_count,
             "lens": g.lens_name,
             "origin": g.origin,
+            "output_type": g.output_type,
             "capability_type": g.capability_type,
             "is_hypothesis": g.is_hypothesis,
             "title": g.title,
             "problem": g.problem,
             "evidence": [{"page": e.page, "quote": e.quote} for e in g.evidence],
-            "full_paper_hits": find_relevant_paper_snippets(paper, g.title, g.problem),
+            "full_paper_hits": find_relevant_paper_snippets(
+                paper, g.title, g.problem, max_snippets=6, snippet_chars=650
+            ),
             "suggested_experiment": g.suggested_experiment,
         }
         for g in gaps_to_review
     ]
 
-    parsed, telemetry = invoke_structured(
-        prompt=DEFENDER_BATCH_PROMPT,
-        schema=DefenderBatchOutput,
-        variables={
-            "facts_digest": wrap_paper_data(_build_facts_digest(reader)),
-            "gaps_json": json.dumps(gaps_payload, indent=2),
-            "paper_data": wrap_paper_data(paper_text),
-        },
-        temperature=0.1,
-        llm=llm,
-    )
+    facts_wrapped = wrap_paper_data(_build_facts_digest(reader))
+    paper_wrapped = wrap_paper_data(paper_text)
 
-    review_map = {r.gap_id: r for r in parsed.reviews}
+    if llm is None:
+        conc = get_settings().concurrency_limit
+        reviews, telemetry = asyncio.run(
+            _defend_gaps_concurrently(gaps_payload, facts_wrapped, paper_wrapped, conc)
+        )
+        review_map = {r.gap_id: r for r in reviews}
+        defender_failed_ids = {
+            r.gap_id for r in reviews if "Defender check failed" in (r.challenge or "")
+        }
+    else:
+        parsed, telemetry = invoke_structured(
+            prompt=DEFENDER_BATCH_PROMPT,
+            schema=DefenderBatchOutput,
+            variables={
+                "facts_digest": facts_wrapped,
+                "gaps_json": json.dumps(gaps_payload, indent=2),
+                "paper_data": paper_wrapped,
+            },
+            temperature=0.1,
+            llm=llm,
+        )
+        review_map = {r.gap_id: r for r in parsed.reviews}
+        defender_failed_ids = set()
 
     survived: list[DefendedGap] = []
     to_revise: list[CandidateGap] = []
     rejected: list[RejectedGap] = []
+    # Track pass-0 rejections lacking verified contradictory evidence for zero-gap recovery
+    soft_rejected_candidates: list[tuple[CandidateGap, str]] = []
 
     for gap in gaps_to_review:
         review = review_map.get(gap.gap_id)
@@ -177,19 +309,8 @@ def run_defender(state: dict, *, llm=None) -> dict:
             if not ok:
                 def_quote, def_page = "", None
 
-        verdict = review.verdict
-        ctype = review.contradiction_type
-        classification = review.classification
-
-        # Deterministic classification-driven action matrix:
-        # - ALREADY_ADDRESSED -> Reject
-        # - UNSUPPORTED -> Reject (do not promote unsupported claims)
-        # - PARTIALLY_EVALUATED -> Rewrite once to describe ONLY the remaining unanswered question
-        # - NOT_EVALUATED / METHODOLOGICAL_LIMITATION -> Eligible to survive
         contradictory_ev = []
         if def_quote and def_page and def_quote_verified:
-            from app.schemas import EvidenceItem
-
             contradictory_ev.append(
                 EvidenceItem(
                     page=def_page,
@@ -199,40 +320,60 @@ def run_defender(state: dict, *, llm=None) -> dict:
                 )
             )
 
-        if classification == "already_addressed" or ctype in ("contradicted_by_experiment", "already_addressed"):
+        verdict = review.verdict
+        ctype = review.contradiction_type
+        classification = review.classification
+
+        # Evidence-driven classification action matrix:
+        if _is_addressed_class(classification) or ctype in ("contradicted_by_experiment", "already_addressed"):
+            # Require actual evidence before discarding on pass 0 — prevents vague "implicitly covered" rejections.
+            if (
+                not contradictory_ev
+                and ctype == "none"
+                and not review.partially_addresses
+                and gap.revision_count == 0
+                and "contradict" not in review.challenge.lower()
+            ):
+                verdict = "revise"
+                classification = "partially_addressed"
+            else:
+                verdict = "rejected"
+                if classification not in ("addressed", "already_addressed"):
+                    classification = "already_addressed"
+        elif classification in ("unsupported", "scope_mismatch"):
             verdict = "rejected"
-            classification = "already_addressed"
-        elif classification == "unsupported":
-            verdict = "rejected"
-        elif classification == "partially_evaluated" and gap.revision_count == 0 and verdict != "rejected":
+        elif classification == "related_but_not_evaluated":
+            verdict = "survives"
+        elif _is_partial_class(classification) and gap.revision_count == 0 and verdict != "rejected":
             verdict = "revise"
         elif verdict == "revise" and gap.revision_count >= 1:
-            verdict = (
-                "rejected"
-                if ctype == "weak_evidence_context_only"
-                else "survives"
-            )
+            verdict = "rejected" if ctype == "weak_evidence_context_only" else "survives"
 
         if verdict == "revise":
+            narrowed = review.reformulated_question.strip()
             feedback = review.feedback_for_critic or (
-                f"Narrow this gap to ONLY the remaining unanswered question. "
-                f"Acknowledge existing evidence: {review.partially_addresses or review.challenge}"
+                f"Narrow this gap to ONLY the remaining unanswered question"
+                + (f": '{narrowed}'" if narrowed else ".")
+                + f" Acknowledge existing evidence: {review.partially_addresses or review.challenge}"
             )
             to_revise.append(gap.model_copy(update={"defender_feedback": feedback}))
         elif verdict == "rejected":
             reason_prefix = f"[{classification}]" if classification else ""
             if ctype != "none" and ctype not in reason_prefix:
                 reason_prefix = f"{reason_prefix}[{ctype}]"
+            reason_text = f"{reason_prefix} {review.challenge}".strip()
             rejected.append(
                 RejectedGap(
                     gap_id=gap.gap_id,
                     lens_name=gap.lens_name,
                     title=gap.title,
                     stage="defender",
-                    reason=f"{reason_prefix} {review.challenge}".strip(),
+                    reason=reason_text,
                     evidence=gap.evidence,
                 )
             )
+            if gap.revision_count == 0 and not contradictory_ev and classification not in ("unsupported", "scope_mismatch"):
+                soft_rejected_candidates.append((gap, review.challenge))
         else:
             survived.append(
                 DefendedGap(
@@ -246,20 +387,43 @@ def run_defender(state: dict, *, llm=None) -> dict:
                     contradiction_type=ctype,
                     classification=classification,
                     partially_addresses=review.partially_addresses,
+                    reformulated_question=review.reformulated_question,
                     contradictory_evidence=contradictory_ev,
                 )
             )
 
+    # Zero-gap recovery check: if EVERY pass-0 candidate was eliminated without a verified
+    # contradictory quote, send up to 2 most-grounded candidates back for one narrow reformulation
+    # instead of falsely returning zero. Never fabricates new gaps or bypasses verification.
+    recovery_triggered = False
+    if not survived and not to_revise and not already_defended_ids and soft_rejected_candidates:
+        recovery_triggered = True
+        for gap, challenge in soft_rejected_candidates[:2]:
+            to_revise.append(
+                gap.model_copy(
+                    update={
+                        "defender_feedback": (
+                            "Zero-gap recovery review: your previous draft was rejected without a "
+                            "verified contradictory quote. Reformulate into the narrowest concrete, "
+                            f"unanswered sub-question (or keep unaddressed scope explicit). Prior note: {challenge}"
+                        )
+                    }
+                )
+            )
+
+    gap_errors = telemetry.pop("gap_errors", [])
     if logger:
         logger.log_agent(
             "defender",
-            step="batch",
+            step="concurrent",
             **telemetry,
             input_data={"gap_ids": [g.gap_id for g in gaps_to_review]},
             output_data={
                 "survived": [d.gap.gap_id for d in survived],
                 "to_revise": [g.gap_id for g in to_revise],
                 "rejected": [{"gap_id": r.gap_id, "reason": r.reason} for r in rejected],
+                "zero_gap_recovery_triggered": recovery_triggered,
+                "gap_errors": gap_errors,
             },
         )
 

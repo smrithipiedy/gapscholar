@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -156,7 +156,8 @@ def test_agent2_planner_returns_three_unique_lenses():
 def test_agent3_citation_scout_fallback_to_openalex():
     oa_paper = ExternalPaper(
         paper_id="oa:W123",
-        title="Efficient Transformers Survey",
+        title="SparseAttn Efficient Transformers Survey",
+        abstract="Surveys linear attention and SparseAttn methods for long document sequences.",
         year=2025,
         url="https://openalex.org/W123",
         relation="related",
@@ -170,7 +171,10 @@ def test_agent3_citation_scout_fallback_to_openalex():
         res = citation_scout.run_citation_scout({
             "run_id": "t3",
             "paper": _paper(),
-            "reader_output": ReaderOutput(title="SparseAttn", summary="s"),
+            "reader_output": ReaderOutput(
+                title="SparseAttn",
+                summary="Linear attention for long document sequences.",
+            ),
         })
     scout_out = res["citation_scout"]
     assert "openalex" in scout_out.sources_used
@@ -200,7 +204,14 @@ def test_agent4_critic_enforces_quote_verification_and_citation_allowlist():
             ),
         ]
     )
-    with patch.object(critic, "invoke_structured", return_value=(fake_critic, _fake_telemetry())):
+    with patch.object(
+        critic,
+        "invoke_structured",
+        side_effect=[
+            (fake_critic, _fake_telemetry()),
+            (CriticOutput(gaps=[fake_critic.gaps[1]]), _fake_telemetry()),  # retry still fails
+        ],
+    ):
         res = critic.run_critic({
             "run_id": "t4",
             "paper": _paper(),
@@ -226,17 +237,13 @@ def test_agent5_defender_caps_revision_at_one():
         suggested_experiment="Test mC4",
         revision_count=1,  # Already revised once!
     )
-    fake_def = DefenderBatchOutput(
-        reviews=[
-            DefenderBatchItem(
-                gap_id="domain_gap-g1",
-                verdict="revise",  # LLM tries to loop again — code MUST stop it!
-                challenge="Still slightly broad.",
-                feedback_for_critic="Narrow it further.",
-            )
-        ]
+    fake_def = DefenderBatchItem(
+        gap_id="domain_gap-g1",
+        verdict="revise",  # LLM tries to loop again — code MUST stop it!
+        challenge="Still slightly broad.",
+        feedback_for_critic="Narrow it further.",
     )
-    with patch.object(defender, "invoke_structured", return_value=(fake_def, _fake_telemetry())):
+    with patch.object(defender, "ainvoke_structured", new=AsyncMock(return_value=(fake_def, _fake_telemetry()))):
         res = defender.run_defender({"run_id": "t5", "paper": _paper(), "candidate_gaps": [g]})
     assert res["gaps_to_revise"] == []
     assert len(res["defended_gaps"]) == 1

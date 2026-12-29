@@ -336,6 +336,14 @@ def _primary_eval_dimensions(title: str, problem: str) -> set[str]:
         dims.add("statistical_sig")
     if any(k in low for k in ("author-agent bias", "author agent bias", "sycophanc", "self-preference")):
         dims.add("speculative_bias")
+    if any(k in low for k in ("trajectory length", "step count", "turn count", "horizon length")):
+        dims.add("trajectory_length")
+    if any(k in low for k in ("repository structure", "non-standard repo", "unseen repo", "project convention")):
+        dims.add("repo_structure")
+    if any(k in low for k in ("task complexity", "complexity-stratified", "command-set sensitivity", "aci command")):
+        dims.add("task_complexity")
+    if any(k in low for k in ("evaluation harness", "harness sensitivity", "test harness", "harness validity")):
+        dims.add("harness_validity")
     return dims
 
 
@@ -473,4 +481,18 @@ def find_relevant_paper_snippets(
         results.append({"page": pg, "score": score, "snippet": text})
         if len(results) >= max_snippets:
             break
+    # Guarantee at least 1 experiment/ablation/table hit from anywhere in the paper
+    # so Defender always sees key empirical results before saying something wasn't tested.
+    if not any("table" in r["snippet"].lower() or "ablation" in r["snippet"].lower() for r in results):
+        fallback_hits: list[tuple[int, int, str]] = []
+        for p in paper.pages:
+            low = p.text.lower()
+            if "table " in low or "ablation" in low or "experiment" in low:
+                score = (3 if "ablation" in low else 0) + (2 if "table " in low else 0) + (1 if "experiment" in low else 0)
+                fallback_hits.append((score, p.page, p.text[:snippet_chars]))
+        fallback_hits.sort(key=lambda x: (-x[0], x[1]))
+        if fallback_hits:
+            sc, pg, txt = fallback_hits[0]
+            results.append({"page": pg, "score": sc, "snippet": txt})
+
     return results

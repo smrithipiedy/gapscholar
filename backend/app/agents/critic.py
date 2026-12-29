@@ -59,8 +59,14 @@ CRITIC_PROMPT = ChatPromptTemplate.from_messages([
             "   correlation or ablation studies.\n"
             "9. For iterative/rebuttal/refinement modules: distinguish overall effectiveness from category-wise\n"
             "   error-correction effectiveness; inspect existing ablations, retention stats, and error analyses.\n"
-            "10. In `related_paper_ids`, you may ONLY use `paper_id` strings copied verbatim from <external_papers>.\n"
-            "11. Propose a concrete, testable `suggested_experiment` that does not duplicate existing experiments."
+            "10. Classify `output_type`: 'research_gap' (unanswered scientific question), "
+            "'improvement_opportunity' (practical engineering/method improvement), or "
+            "'research_hypothesis' (plausible hypothesis needing more evidence).\n"
+            "11. Check reported tables/results against trivial baselines (e.g. random, majority, empty/no-module, "
+            "or un-ablated baselines) — flag gaps where a trivial baseline is missing or surprisingly close.\n"
+            "12. Check that EVERY major claim in the paper has a matching experiment; flag any unsupported or overclaimed assertion.\n"
+            "13. In `related_paper_ids`, you may ONLY use `paper_id` strings copied verbatim from <external_papers>.\n"
+            "14. Propose a concrete, testable `suggested_experiment` that does not duplicate existing experiments."
         ),
     ),
     (
@@ -104,8 +110,32 @@ CRITIC_REVISE_PROMPT = ChatPromptTemplate.from_messages([
 ])
 
 
+CRITIC_QUOTE_FIX_PROMPT = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        (
+            "You are repairing a failed quote verification for ONE research gap.\n"
+            f"{DATA_SECURITY_RULE}\n\n"
+            "Copy the EXACT verbatim substring character-for-character from the matching `[Page N]` "
+            "in <paper_data>. Do NOT paraphrase, truncate mid-word, or change punctuation.\n"
+            "Return EXACTLY 1 gap in `gaps` with the corrected `quote` and exact 1-indexed `page`."
+        ),
+    ),
+    (
+        "human",
+        (
+            "Gap title: {title}\n"
+            "Gap problem: {problem}\n"
+            "Failed quote error: {fail_reason}\n"
+            "Original evidence: {orig_evidence}\n\n"
+            "Paper text with page markers:\n{paper_data}"
+        ),
+    ),
+])
+
+
 def _format_external_pool(scout: CitationScoutOutput) -> tuple[str, set[str]]:
-    pool: list[ExternalPaper] = scout.related_papers + scout.citing_papers
+    pool: list[ExternalPaper] = scout.related_papers + getattr(scout, "references", []) + scout.citing_papers
     if not pool:
         return "(No external papers returned by APIs.)", set()
     lines = []
@@ -119,6 +149,11 @@ def _format_external_pool(scout: CitationScoutOutput) -> tuple[str, set[str]]:
 
 def _format_existing_experiments(reader: ReaderOutput) -> str:
     items = [f"- [p.{f.page}] {f.text}" for f in reader.experiments_and_ablations]
+    for row in reader.experimental_matrix[:8]:
+        items.append(
+            f"- [Matrix p.{row.evidence_page} {row.evidence_ref}] Q: {row.research_question} | "
+            f"Pop: {row.population} | Establishes: {row.findings} | NOT established: {row.not_established}"
+        )
     for f in reader.metrics[:5]:
         items.append(f"- [Metric, p.{f.page}] {f.text}")
     return "\n".join(items) if items else "(Check full paper text for tables/ablations.)"
@@ -139,6 +174,7 @@ def run_critic(state: dict, *, llm=None) -> dict:
     scout: CitationScoutOutput = state["citation_scout"]
     lens: ReviewLens = state["lens"]
     revision_gap: CandidateGap | None = state.get("revision_gap")
+    preferred_provider: str | None = state.get("preferred_provider")
 
     paper_text = format_paper_with_pages(paper, max_chars=get_effective_max_chars("agent"))
     ext_text, valid_ids = _format_external_pool(scout)
@@ -164,6 +200,7 @@ def run_critic(state: dict, *, llm=None) -> dict:
             },
             temperature=0.25,
             llm=llm,
+            preferred_provider=preferred_provider,
         )
     else:
         parsed, telemetry = invoke_structured(
@@ -182,6 +219,7 @@ def run_critic(state: dict, *, llm=None) -> dict:
             },
             temperature=0.3,
             llm=llm,
+            preferred_provider=preferred_provider,
         )
 
     accepted: list[CandidateGap] = []
@@ -204,17 +242,45 @@ def run_critic(state: dict, *, llm=None) -> dict:
         )
 
         if not all_ok:
-            rejected.append(
-                RejectedGap(
-                    gap_id=gap_id,
-                    lens_name=lens.name,
-                    title=draft.title,
-                    stage="quote_verification",
-                    reason=f"Quote verification failed: {fail_reason}",
-                    evidence=verified_ev,
+            # Retry ONCE to repair the exact verbatim quote before rejecting the gap.
+            repaired_ok = False
+            if llm is None:
+                try:
+                    fix_parsed, _ = invoke_structured(
+                        prompt=CRITIC_QUOTE_FIX_PROMPT,
+                        schema=CriticOutput,
+                        variables={
+                            "title": draft.title,
+                            "problem": draft.problem,
+                            "fail_reason": fail_reason,
+                            "orig_evidence": json.dumps([e.model_dump() for e in draft.evidence], ensure_ascii=False),
+                            "paper_data": wrap_paper_data(paper_text),
+                        },
+                        temperature=0.0,
+                        llm=llm,
+                    )
+                    if fix_parsed.gaps:
+                        fixed_ev, all_ok2, fail_reason2 = verify_evidence_list(paper, fix_parsed.gaps[0].evidence)
+                        if all_ok2:
+                            verified_ev = fixed_ev
+                            repaired_ok = True
+                        else:
+                            fail_reason = fail_reason2
+                except Exception:
+                    pass
+
+            if not repaired_ok:
+                rejected.append(
+                    RejectedGap(
+                        gap_id=gap_id,
+                        lens_name=lens.name,
+                        title=draft.title,
+                        stage="quote_verification",
+                        reason=f"Quote verification failed after 1 retry: {fail_reason}",
+                        evidence=verified_ev,
+                    )
                 )
-            )
-            continue
+                continue
 
         accepted.append(
             CandidateGap(
@@ -223,12 +289,16 @@ def run_critic(state: dict, *, llm=None) -> dict:
                 lens_name=lens.name,
                 title=draft.title,
                 problem=draft.problem,
+                why_it_matters=draft.why_it_matters,
                 evidence=verified_ev,
                 suggested_experiment=draft.suggested_experiment,
+                compute_needed=draft.compute_needed,
+                difficulty=draft.difficulty,
                 preliminary_feasibility=draft.preliminary_feasibility,
                 related_paper_ids=safe_related_ids,
                 origin=draft.origin,
                 capability_type=draft.capability_type,
+                output_type=draft.output_type,
                 is_hypothesis=draft.is_hypothesis,
                 revision_count=rev_count,
                 revision_history=rev_hist,

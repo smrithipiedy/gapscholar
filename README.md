@@ -77,10 +77,11 @@ backend\.venv\Scripts\python.exe backend/run_stub_demo.py
 backend\.venv\Scripts\python.exe -m pytest backend/tests -v
 ```
 
-## Design Inspirations (Pending Final Citation Confirmation)
+## Design Inspirations
 
 - **DIAGPaper**: *DIAGPaper: Diagnosing Valid and Specific Weaknesses in Scientific Papers via Multi-Agent Reasoning* — Zhuoyang Zou, Ayaan Ansari, Dongfu Jiang Zhang (DC Zhang), Derrick Lee, Wenchao Yin (`arXiv:2601.07611`).
-- **ResearchGap AI**: Open-source multi-agent deep-research web platform pattern (no single canonical peer-reviewed arXiv paper found — please confirm which specific repository/reference you want cited).
+- **ResearchGap AI**: Open-source repository by `maryamyaseen0209`.
+- *(All code in GapScholar is original; neither source was copied.)*
 
 ## Known Limitations
 

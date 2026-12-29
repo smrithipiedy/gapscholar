@@ -14,20 +14,28 @@
 - Updated Critic/Defender prompts for cross-LLM vs. cross-benchmark vs. cross-domain distinction, ranking formula vs. upstream LLM variance, and overall vs. category-wise Rebuttal effectiveness.
 - Added distinct evaluation dimension guards in deduplication and independent `evidence_score` calibration.
 
-### Round 3 — Root-Cause Fix for Live Truncation Blindspot & Strict Action Matrix
-- **Root Cause Found (`backend/logs/live-cd30cabfb7.json`)**:
-  - Even after failing over from Groq → Gemini, `config.py` kept tiny Groq char limits (`9500` / `5000` / `7000`), leaving Reader with `0` limitations, Critics seeing ~page 1 only, and Defender missing Table 5 and model-level comparison tables.
-- **Fixes Applied**:
-  - Added `get_effective_max_chars()` in `backend/app/services/llm.py` so switching to Gemini unlocks full-paper budgets (42k chars Reader/Defender, 30k Critic) dynamically.
-  - Boosted `table N`, `ablation`, `limitation`, `human eval`, `correlation`, `precision`, `recall`, `specificity`, `open-source`, `closed-source`, and `runtime` scoring in `backend/app/services/pdf_loader.py`.
-  - Added deterministic full-paper evidence locator `find_relevant_paper_snippets()` in `backend/app/services/verifier.py`, passed to Defender for every gap so tables/ablations on ANY page are surfaced even when excerpts are truncated.
-  - Added `ReaderOutput.experiments_and_ablations` (code-verified) and passed it to both Critics and Defender.
-  - Added `contradictory_evidence` and `is_hypothesis` fields in `backend/app/schemas.py`.
-  - Enforced the exact 5-class action matrix in `backend/app/agents/defender.py`: `already_addressed` → reject; `unsupported` → reject; `partially_evaluated` → rewrite once (`revision_count == 0`); `not_evaluated` / `methodological_limitation` → eligible.
-  - Hard-blocked `already_addressed` and `unsupported` in `backend/app/agents/ranker.py` and capped `is_hypothesis=True` confidence below `high`.
-  - Added `paper_length`, `model_scale`, `statistical_sig`, and `speculative_bias` dimensions to `_primary_eval_dimensions()`.
-- **Tests (`backend/tests/test_regression_diagpaper.py`)**: `30 passed in 1.47s`.
+### Round 3 — Root-Cause Fix for Live Truncation Blindspot & LangChain Upgrades
+- Fixed truncation blindspot with `get_effective_max_chars()` and boosted table/ablation/limitation page scoring in `pdf_loader.py`.
+- Added `find_relevant_paper_snippets()` in `verifier.py` and `ReaderOutput.experiments_and_ablations`.
+- Added `merge_gaps_by_id` reducer, `MemorySaver` checkpointer, `RetryPolicy`, `export_graph_mermaid()`, `@tool` wrappers (`tools.py`), `GapScholarCallbackHandler` middleware (`callbacks.py`), and optional OpenRouter provider (`llm.py`).
+- Added section detection (`detect_sections`), chunked Reader pass, and CLI stub demo (`run_stub_demo.py`).
 
-## Remaining Limitations
-- Semantic Scholar unauthenticated endpoints frequently return HTTP 429; GapScholar fast-fails to OpenAlex + arXiv via circuit breaker, which can yield `retrieval_coverage="limited"` and cap novelty scores.
-- Complex multi-column PDF table layouts extracted via PyMuPDF plain text can occasionally split headers from numeric cells; adding structured table extraction (`page.find_tables()`) would further improve precision.
+### Round 4 — Evidence-Driven Scientific Review & Anti-False-Negative Overhaul
+- **Root Cause Found (`backend/logs/live-03e2300c5e.json` — SWE-agent run)**:
+  - Defender rejected **6/6** valid SWE-agent candidates as `[already_addressed]` using vague excuses ("implicitly covered by SWE-bench", "standard evaluation harness", "paper discusses ACI design"), yielding `top_gaps: 0` with no zero-gap recovery and no Experimental Coverage Matrix.
+- **Changes Made**:
+  - `schemas.py`: Added `ExperimentCoverageEntry`, `ReaderOutput.experimental_matrix` / `research_problem` / `assumptions` / `baselines` / `conclusions`, `OutputCategory` (`research_gap`, `improvement_opportunity`, `research_hypothesis`), `reformulated_question`, and expanded `GapClassification` (`addressed`, `partially_addressed`, `related_but_not_evaluated`, `scope_mismatch`, retaining backwards-compatible aliases).
+  - `reader.py`: Builds structured research profile and Experimental Coverage Matrix (recording what each experiment establishes vs. does NOT establish) and merges matrix rows across section chunks.
+  - `planner.py`: Selects 3 distinct lenses grounded in what the experimental coverage matrix establishes vs. leaves untested.
+  - `critic.py`: Uses the Experimental Coverage Matrix and classifies `output_type` (`research_gap` / `improvement_opportunity` / `research_hypothesis`).
+  - `defender.py`: Anti-false-negative rules forbidding vague "implicitly covered" rejections; requires verified `defense_quote` / `partially_addresses` evidence to mark `addressed` on pass 0 (otherwise downgrades to `partially_addressed` reformulation); preserves `related_but_not_evaluated`; adds **zero-gap recovery** revisiting up to 2 pass-0 candidates rejected without verified contradictory quotes.
+  - `novelty_checker.py`: Uses exact non-overclaiming phrasing (`"No directly matching work was found in the sources searched."`, `"Related work addresses part of this question."`, `"The distinction from existing work requires further verification."`).
+  - `ranker.py`: Hard-blocks `addressed`, `already_addressed`, `unsupported`, and `scope_mismatch`; preserves `output_type`.
+  - `verifier.py`: Added `trajectory_length`, `repo_structure`, `task_complexity`, and `harness_validity` to `_primary_eval_dimensions()`.
+  - `frontend/src/App.jsx`: Displays `Research Gap` / `Improvement` / `Hypothesis` badge on each card.
+  - `backend/tests/test_regression_swe_agent.py`: Added SWE-agent regression tests covering Experimental Coverage Matrix, `partially_addressed` reformulation, `related_but_not_evaluated` preservation, vague implicit-rejection downgrade, zero-gap recovery, distinct question separation, `output_type` preservation, and non-overclaiming novelty phrasing.
+
+## Known Limitations
+- Complex multi-column PDF tables extracted as plain text via PyMuPDF can occasionally split headers from numeric cells.
+- On Groq's 8,000 TPM free tier, long papers rely on chunking and automatic fallback to Gemini / OpenRouter when configured.
+- The uploaded SWE-agent PDF was not persisted inside the repo (only its run log `live-03e2300c5e.json` was available), so regression tests use deterministic synthetic fixtures modeled on the actual SWE-agent run rather than re-reading the binary PDF.

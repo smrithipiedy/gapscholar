@@ -25,8 +25,9 @@ from __future__ import annotations
 import operator
 from typing import Annotated, Callable, Optional, TypedDict
 
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Send
+from langgraph.types import RetryPolicy, Send
 
 from app.schemas import (
     CandidateGap,
@@ -70,6 +71,7 @@ class GapScholarState(TypedDict, total=False):
     # Inputs (set once when the graph starts)
     run_id: str
     paper: ParsedPaper
+    cutoff_date: Optional[str]  # Optional YYYY-MM-DD filter for external literature searches
 
     # Linear stage outputs (each node overwrites its own field)
     reader_output: ReaderOutput
@@ -103,6 +105,7 @@ class CriticTaskState(TypedDict, total=False):
     citation_scout: CitationScoutOutput
     lens: ReviewLens
     revision_gap: Optional[CandidateGap]  # None on first pass; populated on 1-time revision
+    preferred_provider: Optional[str]  # Round-robin across healthy LLM providers
 
 
 # ---------------------------------------------------------------------------
@@ -110,8 +113,15 @@ class CriticTaskState(TypedDict, total=False):
 # ---------------------------------------------------------------------------
 
 def fan_out_critics(state: GapScholarState) -> list[Send]:
-    """After Citation Scout, launch one Critic node per ReviewLens in parallel."""
+    """After Planner & Citation Scout, launch one Critic node per ReviewLens in parallel.
+
+    Spreads parallel Critics across healthy LLM providers (never waiting on an
+    exhausted provider in daily/TPD cooldown).
+    """
+    from app.services.llm import get_healthy_providers
+
     lenses = state.get("lenses", [])
+    healthy = get_healthy_providers()
     return [
         Send(
             "critic",
@@ -122,9 +132,10 @@ def fan_out_critics(state: GapScholarState) -> list[Send]:
                 "citation_scout": state["citation_scout"],
                 "lens": lens,
                 "revision_gap": None,
+                "preferred_provider": healthy[idx % len(healthy)] if healthy else None,
             },
         )
-        for lens in lenses
+        for idx, lens in enumerate(lenses)
     ]
 
 
@@ -168,6 +179,11 @@ def route_after_defender(state: GapScholarState) -> list[Send] | str:
 #    in real LLM agents one at a time without changing the graph wiring.
 # ---------------------------------------------------------------------------
 
+def _dispatch_critics_barrier(state: GapScholarState) -> dict:
+    """Join barrier so LangGraph waits for BOTH Planner and Citation Scout before fan-out."""
+    return {}
+
+
 def build_gapscholar_graph(
     *,
     reader_fn: Callable,
@@ -177,26 +193,38 @@ def build_gapscholar_graph(
     defender_fn: Callable,
     novelty_checker_fn: Callable,
     ranker_fn: Callable,
+    checkpointer=None,
 ):
-    """Compile and return the GapScholar StateGraph."""
+    """Compile and return the GapScholar StateGraph.
+
+    Pass `checkpointer=MemorySaver()` to enable per-node state snapshots and
+    debugging/replay without requiring a database.
+    """
     graph = StateGraph(GapScholarState)
 
-    # Register every node (just like naming steps in a pipeline)
+    # Register every node (Citation Scout uses RetryPolicy for transient API blips)
     graph.add_node("reader", reader_fn)
     graph.add_node("planner", planner_fn)
-    graph.add_node("citation_scout", citation_scout_fn)
+    graph.add_node(
+        "citation_scout",
+        citation_scout_fn,
+        retry_policy=RetryPolicy(max_attempts=2, initial_interval=1.0),
+    )
     graph.add_node("critic", critic_fn)
+    graph.add_node("dispatch_critics", _dispatch_critics_barrier)
     graph.add_node("defender", defender_fn)
     graph.add_node("novelty_checker", novelty_checker_fn)
     graph.add_node("ranker", ranker_fn)
 
-    # Linear edges: START -> Reader -> Planner -> Citation Scout
+    # Start with Reader, then fan out Planner and Citation Scout IN PARALLEL
+    # (Citation Scout only needs the paper title & Reader output, not Planner's lenses).
     graph.add_edge(START, "reader")
     graph.add_edge("reader", "planner")
-    graph.add_edge("planner", "citation_scout")
+    graph.add_edge("reader", "citation_scout")
 
-    # Parallel fan-out: Citation Scout -> 3 Critic workers (via Send)
-    graph.add_conditional_edges("citation_scout", fan_out_critics, ["critic"])
+    # Join barrier waits for BOTH Planner and Citation Scout, then spawns 3 Critics in parallel
+    graph.add_edge(["planner", "citation_scout"], "dispatch_critics")
+    graph.add_conditional_edges("dispatch_critics", fan_out_critics, ["critic"])
 
     # LangGraph waits for ALL parallel Critic workers to finish before Defender runs
     graph.add_edge("critic", "defender")
@@ -213,10 +241,10 @@ def build_gapscholar_graph(
     graph.add_edge("novelty_checker", "ranker")
     graph.add_edge("ranker", END)
 
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)
 
 
-def build_stub_graph():
+def build_stub_graph(*, use_checkpointer: bool = False):
     """Convenience builder wired with all 7 stub agents."""
     from app.agents.stubs import (
         stub_citation_scout,
@@ -236,11 +264,12 @@ def build_stub_graph():
         defender_fn=stub_defender,
         novelty_checker_fn=stub_novelty_checker,
         ranker_fn=stub_ranker,
+        checkpointer=MemorySaver() if use_checkpointer else None,
     )
 
 
-def build_live_graph():
-    """Convenience builder wired with all 7 real ChatGroq-powered agents."""
+def build_live_graph(*, use_checkpointer: bool = False):
+    """Convenience builder wired with all 7 real agents (Groq / Gemini / OpenRouter)."""
     from app.agents.citation_scout import run_citation_scout
     from app.agents.critic import run_critic
     from app.agents.defender import run_defender
@@ -257,4 +286,10 @@ def build_live_graph():
         defender_fn=run_defender,
         novelty_checker_fn=run_novelty_checker,
         ranker_fn=run_ranker,
+        checkpointer=MemorySaver() if use_checkpointer else None,
     )
+
+
+def export_graph_mermaid() -> str:
+    """Return an auto-generated Mermaid diagram directly from the compiled LangGraph."""
+    return build_stub_graph().get_graph().draw_mermaid()

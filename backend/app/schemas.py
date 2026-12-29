@@ -11,12 +11,17 @@ NoveltyStatus = Literal["no match found", "partial overlap", "direct overlap", "
 RetrievalCoverage = Literal["none", "limited", "adequate"]
 GapOrigin = Literal["author_acknowledged", "discovered"]
 CapabilityType = Literal["missing", "untested", "methodological", "evaluation"]
+OutputCategory = Literal["research_gap", "improvement_opportunity", "research_hypothesis"]
 GapClassification = Literal[
     "not_evaluated",
     "partially_evaluated",
+    "partially_addressed",
+    "related_but_not_evaluated",
     "methodological_limitation",
     "already_addressed",
+    "addressed",
     "unsupported",
+    "scope_mismatch",
 ]
 DefenderVerdict = Literal["survives", "revise", "rejected"]
 ContradictionType = Literal[
@@ -46,6 +51,22 @@ class PaperSection(BaseModel):
     text: str
 
 
+class PaperIngestionInfo(BaseModel):
+    """Metadata describing how a paper URL was resolved and ingested."""
+    original_url: str = ""
+    final_url: str = ""
+    publisher: str = "Unknown"
+    source_type: Literal["uploaded_pdf", "direct_pdf", "open_access_pdf", "fulltext_html", "fulltext_xml"] = "uploaded_pdf"
+    doi: Optional[str] = None
+    arxiv_id: Optional[str] = None
+    pmcid: Optional[str] = None
+    pmid: Optional[str] = None
+    venue: str = ""
+    year: Optional[int] = None
+    oa_source: Optional[str] = None
+    steps_taken: list[str] = Field(default_factory=list)
+
+
 class ParsedPaper(BaseModel):
     title: str = ""
     authors: list[str] = Field(default_factory=list)
@@ -54,6 +75,7 @@ class ParsedPaper(BaseModel):
     pages: list[PaperPage] = Field(default_factory=list)
     sections: list[PaperSection] = Field(default_factory=list)
     full_text_preview: str = ""
+    ingestion: Optional[PaperIngestionInfo] = None
 
 
 # ---------------------------------------------------------------------------
@@ -66,9 +88,26 @@ class QuotedFact(BaseModel):
     page: int = Field(..., ge=1, description="1-indexed page number where the quote appears.")
 
 
+class ExperimentCoverageEntry(BaseModel):
+    """One row of the Experimental Coverage Matrix built by the Reader."""
+    research_question: str = Field(..., description="What this experiment/ablation/analysis tries to establish.")
+    method: str = Field(default="", description="How it was investigated (e.g. ablation, benchmark eval, correlation).")
+    variables: str = Field(default="", description="What factors were changed, controlled, or compared.")
+    dataset: str = Field(default="", description="Dataset or benchmark used.")
+    population: str = Field(default="", description="Domain, repositories, users, or models evaluated.")
+    metrics: str = Field(default="", description="What was measured.")
+    findings: str = Field(default="", description="What the results actually establish.")
+    not_established: str = Field(default="", description="What this experiment does NOT establish.")
+    evidence_page: int = Field(default=1, ge=1)
+    evidence_ref: str = Field(default="", description="Exact Table/Figure/Section/passage reference.")
+
+
 class ReaderOutput(BaseModel):
     title: str = Field(default="", description="Paper title as written in the PDF.")
     summary: str = Field(..., description="2-3 sentence summary of the paper's goal and contribution.")
+    research_problem: str = Field(default="", description="Core research problem the paper addresses.")
+    assumptions: list[str] = Field(default_factory=list, description="Key methodological assumptions.")
+    baselines: list[str] = Field(default_factory=list, description="Baselines or comparison methods used.")
     claims: list[QuotedFact] = Field(default_factory=list, description="Main claims and findings.")
     method: list[QuotedFact] = Field(default_factory=list, description="Key methodology components.")
     datasets: list[QuotedFact] = Field(default_factory=list, description="Datasets or benchmarks used.")
@@ -77,8 +116,13 @@ class ReaderOutput(BaseModel):
         default_factory=list,
         description="Key component ablations, model-level comparisons, correlation analyses, human evaluations, error analyses, tables, and runtime/cost measurements.",
     )
+    experimental_matrix: list[ExperimentCoverageEntry] = Field(
+        default_factory=list,
+        description="Structured Experimental Coverage Matrix distinguishing what each experiment establishes vs. does not establish.",
+    )
     limitations: list[QuotedFact] = Field(default_factory=list, description="Limitations stated by the authors.")
     future_work: list[QuotedFact] = Field(default_factory=list, description="Future-work directions stated by the authors.")
+    conclusions: str = Field(default="", description="Authors' main conclusions.")
     verified_quotes: int = 0
     unverified_quotes_dropped: int = 0
 
@@ -113,13 +157,14 @@ class ExternalPaper(BaseModel):
     title: str
     authors: list[str] = Field(default_factory=list)
     year: Optional[int] = None
+    publication_date: str = ""  # YYYY-MM-DD or YYYY when provided by API
     venue: str = ""
     abstract: str = ""
     url: str = ""
     doi: str = ""
     arxiv_id: str = ""
     citation_count: Optional[int] = None
-    relation: Literal["related", "citing", "novelty_match"] = "related"
+    relation: Literal["related", "citing", "reference", "novelty_match"] = "related"
     source_api: PaperSourceAPI
 
 
@@ -128,6 +173,11 @@ class CitationScoutOutput(BaseModel):
     sources_used: list[str] = Field(default_factory=list)
     related_papers: list[ExternalPaper] = Field(default_factory=list)
     citing_papers: list[ExternalPaper] = Field(default_factory=list)
+    references: list[ExternalPaper] = Field(default_factory=list)
+    filtering_log: list[dict] = Field(
+        default_factory=list,
+        description="Audit trail recording why each retrieved paper was kept or dropped.",
+    )
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -148,8 +198,11 @@ class CandidateGap(BaseModel):
     lens_name: str
     title: str = Field(..., description="Short, specific title for the research gap.")
     problem: str = Field(..., description="Clear description of what is missing or flawed.")
+    why_it_matters: str = Field(default="", description="Why solving this gap matters scientifically or practically.")
     evidence: list[EvidenceItem] = Field(default_factory=list, description="At least 1 verbatim quote with page.")
     suggested_experiment: str = Field(..., description="Concrete experiment to address or test this gap.")
+    compute_needed: str = Field(default="", description="Estimated GPU/compute needed (e.g. '1x T4/A10G, few hours').")
+    difficulty: str = Field(default="", description="Estimated difficulty (low/medium/high).")
     preliminary_feasibility: int = Field(default=3, ge=1, le=5)
     related_paper_ids: list[str] = Field(
         default_factory=list,
@@ -157,6 +210,7 @@ class CandidateGap(BaseModel):
     )
     origin: GapOrigin = "discovered"
     capability_type: CapabilityType = "evaluation"
+    output_type: OutputCategory = "research_gap"
     is_hypothesis: bool = False
     merged_from: list[str] = Field(default_factory=list)
     revision_count: int = 0
@@ -168,12 +222,15 @@ class CriticDraftGap(BaseModel):
     """Schema the LLM outputs directly for each gap (no internal tracking fields)."""
     title: str = Field(..., description="Short, specific title for the research gap.")
     problem: str = Field(..., description="Clear explanation of what is missing, unverified, or fragile.")
+    why_it_matters: str = Field(default="", description="Why addressing this gap matters.")
     evidence: list[EvidenceItem] = Field(
         ...,
         min_length=1,
         description="1 to 3 exact verbatim quotes with 1-indexed page numbers.",
     )
     suggested_experiment: str = Field(..., description="Concrete follow-up experiment, dataset, or ablation.")
+    compute_needed: str = Field(default="", description="Rough compute needed (e.g. 'API only' or '1x A10G').")
+    difficulty: str = Field(default="", description="low, medium, or high.")
     preliminary_feasibility: int = Field(..., ge=1, le=5, description="1=very hard, 5=straightforward.")
     related_paper_ids: list[str] = Field(
         default_factory=list,
@@ -186,6 +243,14 @@ class CriticDraftGap(BaseModel):
     capability_type: CapabilityType = Field(
         default="evaluation",
         description="'untested' if capability is simply not evaluated yet; 'missing' if demonstrably absent; 'methodological' or 'evaluation'.",
+    )
+    output_type: OutputCategory = Field(
+        default="research_gap",
+        description=(
+            "'research_gap' for an unanswered scientific question; "
+            "'improvement_opportunity' for a practical engineering/method improvement; "
+            "'research_hypothesis' for a plausible hypothesis needing more evidence."
+        ),
     )
     is_hypothesis: bool = Field(
         default=False,
@@ -230,13 +295,18 @@ class DefenderLLMResult(BaseModel):
     classification: GapClassification = Field(
         default="not_evaluated",
         description=(
-            "Classify the gap strictly as: 'not_evaluated', 'partially_evaluated', "
-            "'methodological_limitation', 'already_addressed', or 'unsupported'."
+            "Classify strictly as one of: 'addressed'/'already_addressed', "
+            "'partially_addressed'/'partially_evaluated', 'related_but_not_evaluated', "
+            "'not_evaluated', 'methodological_limitation', 'unsupported', or 'scope_mismatch'."
         ),
     )
     partially_addresses: str = Field(
         default="",
-        description="Any existing experiment, ablation, correlation, human eval, case study, or error analysis that partially or fully addresses this gap.",
+        description="Exact existing experiment, ablation, correlation, human eval, case study, or error analysis that partially or fully addresses this gap.",
+    )
+    reformulated_question: str = Field(
+        default="",
+        description="For partially_addressed candidates, a narrower unanswered research question preserving what remains untested.",
     )
     contradictory_evidence: list[EvidenceItem] = Field(default_factory=list)
 
@@ -252,6 +322,7 @@ class DefendedGap(BaseModel):
     contradiction_type: ContradictionType = "none"
     classification: GapClassification = "not_evaluated"
     partially_addresses: str = ""
+    reformulated_question: str = ""
     contradictory_evidence: list[EvidenceItem] = Field(default_factory=list)
 
 
@@ -346,12 +417,15 @@ class FinalGapCard(BaseModel):
     lens_name: str
     title: str
     problem: str
+    why_it_matters: str = ""
     evidence: list[EvidenceItem]
     defender_challenge: str = ""
     novelty_status: NoveltyStatus
     novelty_rationale: str = ""
     closest_work: list[ExternalPaper] = Field(default_factory=list)
     suggested_experiment: str
+    compute_needed: str = ""
+    difficulty: str = ""
     confidence: ConfidenceLevel
     evidence_score: int = Field(..., ge=1, le=5)
     novelty_score: int = Field(..., ge=1, le=5)
@@ -361,6 +435,7 @@ class FinalGapCard(BaseModel):
     revision_count: int = 0
     origin: GapOrigin = "discovered"
     capability_type: CapabilityType = "evaluation"
+    output_type: OutputCategory = "research_gap"
     is_hypothesis: bool = False
     retrieval_coverage: RetrievalCoverage = "adequate"
     literature_verified: bool = True

@@ -27,6 +27,14 @@ def test_invoke_structured_falls_back_from_groq_429_to_gemini():
         groq_model="openai/gpt-oss-120b",
         gemini_api_key="AIza-test-key",
         gemini_model="gemini-2.5-flash",
+        openrouter_api_key="",
+        groq_rpm=30,
+        groq_tpm=8000,
+        gemini_rpm=15,
+        gemini_tpm=250000,
+        openrouter_rpm=20,
+        openrouter_tpm=100000,
+        llm_max_output_tokens=1800,
     )
 
     calls: list[str] = []
@@ -35,7 +43,7 @@ def test_invoke_structured_falls_back_from_groq_429_to_gemini():
         calls.append(provider)
         return provider
 
-    def fake_once(model, p, schema, vars_):
+    def fake_once(model, p, schema, vars_, provider=""):
         if model == "groq":
             raise RuntimeError(
                 "Error code: 429 - {'error': {'message': 'Rate limit reached ... tokens per minute (TPM)', 'code': 'rate_limit_exceeded'}}"
@@ -71,3 +79,52 @@ def test_invoke_structured_falls_back_from_groq_429_to_gemini():
     assert parsed2.answer == "from-gemini"
     assert calls == ["gemini"]
     llm._clear_cooldowns()
+
+
+def test_parse_cooldown_handles_tpd_and_retry_window():
+    tpd_err = RuntimeError(
+        "Rate limit reached on tokens per day (TPD): Limit 200000, Used 198679. Please try again in 39m23.04s."
+    )
+    assert llm._parse_cooldown_seconds(tpd_err) >= 2300.0
+
+    short_err = RuntimeError("Please try again in 2m15.5s.")
+    assert 134.0 <= llm._parse_cooldown_seconds(short_err) <= 136.0
+
+
+def test_tpd_exhausted_groq_is_excluded_from_fallback_candidates():
+    llm._clear_cooldowns()
+    fake_settings = MagicMock(
+        active_provider="groq",
+        groq_api_key="gsk-test-key",
+        groq_model="openai/gpt-oss-120b",
+        gemini_api_key="AIza-test-key",
+        gemini_model="gemini-3.1-flash-lite",
+        openrouter_api_key="",
+    )
+    with patch.object(llm, "get_settings", return_value=fake_settings):
+        llm._set_cooldown("groq", 2363.0)  # 39m TPD exhaustion
+        assert llm._candidate_providers() == ["gemini"]
+    llm._clear_cooldowns()
+
+
+def test_fit_variables_trims_gemini_prompt_for_groq_8k_tpm():
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", "You are a reviewer."),
+        ("human", "Paper:\n{paper_data}"),
+    ])
+    big_paper = "<paper_data>\n" + ("word " * 6000) + "\n</paper_data>"
+    fake_settings = MagicMock(
+        gemini_tpm=250000,
+        openrouter_tpm=100000,
+        groq_tpm=8000,
+        llm_max_output_tokens=1800,
+    )
+    with patch.object(llm, "get_settings", return_value=fake_settings):
+        groq_vars, groq_est = llm._fit_variables_to_provider(prompt, {"paper_data": big_paper}, "groq")
+        gem_vars, gem_est = llm._fit_variables_to_provider(prompt, {"paper_data": big_paper}, "gemini")
+
+    assert len(groq_vars["paper_data"]) < len(big_paper)
+    assert groq_est <= 8000
+    assert gem_vars["paper_data"] == big_paper
+
+
