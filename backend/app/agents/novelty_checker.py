@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
 from langchain_core.prompts import ChatPromptTemplate
 
@@ -29,7 +30,7 @@ from app.schemas import (
 )
 from app.services.citation_apis import deduplicate_papers, search_academic_papers
 from app.services.llm import DATA_SECURITY_RULE, ainvoke_structured, invoke_structured, wrap_external_papers
-from app.services.logger import get_logger
+from app.services.logger import emit_run_event, get_logger
 from app.services.verifier import filter_verified_papers, sanitize_novelty_label
 
 NOVELTY_BATCH_PROMPT = ChatPromptTemplate.from_messages([
@@ -81,25 +82,68 @@ NOVELTY_SINGLE_PROMPT = ChatPromptTemplate.from_messages([
 
 async def _check_novelty_concurrently(
     gaps_payload: list[dict],
-    ext_wrapped: str,
+    ext_wrapped_by_gap: dict[str, str],
     concurrency_limit: int,
+    run_id: str = "",
 ) -> tuple[list[NoveltyBatchItem], dict]:
     sem = asyncio.Semaphore(max(1, concurrency_limit))
+    total = len(gaps_payload)
+    completed = 0
+    done_lock = asyncio.Lock()
 
     async def _run_one(gp: dict) -> tuple[NoveltyBatchItem, dict]:
+        nonlocal completed
+        gid = gp["gap_id"]
         async with sem:
+            if run_id:
+                emit_run_event(run_id, "agent_progress", {
+                    "agent": "novelty_checker",
+                    "gap_id": gid,
+                    "title": gp.get("title", ""),
+                    "status": "running",
+                    "completed": completed,
+                    "total": total,
+                })
             try:
                 res, tel = await ainvoke_structured(
                     prompt=NOVELTY_SINGLE_PROMPT,
                     schema=NoveltyLLMResult,
-                    variables={"gap_json": json.dumps(gp, indent=2), "external_papers": ext_wrapped},
+                    variables={
+                        "gap_json": json.dumps(gp, indent=2),
+                        "external_papers": ext_wrapped_by_gap.get(gid, "(No papers retrieved.)"),
+                    },
                     temperature=0.1,
                 )
-                return NoveltyBatchItem(gap_id=gp["gap_id"], **res.model_dump(exclude={"gap_id"})), tel
+                async with done_lock:
+                    completed += 1
+                    cur_done = completed
+                if run_id:
+                    emit_run_event(run_id, "agent_progress", {
+                        "agent": "novelty_checker",
+                        "gap_id": gid,
+                        "title": gp.get("title", ""),
+                        "status": "done",
+                        "completed": cur_done,
+                        "total": total,
+                    })
+                return NoveltyBatchItem(gap_id=gid, **res.model_dump(exclude={"gap_id"})), tel
             except Exception as exc:
+                async with done_lock:
+                    completed += 1
+                    cur_done = completed
+                if run_id:
+                    emit_run_event(run_id, "agent_progress", {
+                        "agent": "novelty_checker",
+                        "gap_id": gid,
+                        "title": gp.get("title", ""),
+                        "status": "failed",
+                        "completed": cur_done,
+                        "total": total,
+                        "error": str(exc)[:140],
+                    })
                 # Per-gap resilience: mark failed gap as 'not checked' (never crash run or claim verified).
                 return NoveltyBatchItem(
-                    gap_id=gp["gap_id"],
+                    gap_id=gid,
                     status="no match found",  # overridden below via closest_paper_ids=[] -> 'not checked'
                     rationale=f"Novelty check call failed ({str(exc)[:140]}); marked not checked.",
                     closest_paper_ids=[],
@@ -130,38 +174,71 @@ def _assess_retrieval_coverage(num_papers: int, warnings: list[str]) -> tuple[Re
     return "adequate", True
 
 
+def _build_gap_queries(gap_title: str, gap_problem: str) -> list[str]:
+    """Generate 2 distinct targeted search queries for a single research gap."""
+    q1 = re.sub(r"\s+", " ", (gap_title or "").strip())[:95]
+    stop = {"that", "this", "with", "from", "have", "been", "does", "not", "only", "when", "more", "than", "their", "paper", "model"}
+    prob_words = [w for w in re.findall(r"[a-zA-Z0-9\-]{4,}", gap_problem or "") if w.lower() not in stop]
+    q2 = " ".join(prob_words[:8])[:95]
+    out: list[str] = []
+    seen: set[str] = set()
+    for q in (q1, q2):
+        key = q.lower().strip()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(q)
+    # Ensure 2 queries even if title and problem keywords overlapped
+    if len(out) == 1 and out[0]:
+        alt = f"{out[0]} benchmark evaluation"[:95]
+        if alt.lower() not in seen:
+            out.append(alt)
+    return out[:2]
+
+
 def run_novelty_checker(state: dict, *, llm=None) -> dict:
     defended: list[DefendedGap] = state.get("defended_gaps", [])
     scout: CitationScoutOutput = state.get("citation_scout") or CitationScoutOutput()
     base_pool: list[ExternalPaper] = (
         scout.related_papers + getattr(scout, "references", []) + scout.citing_papers
     )
-    logger = get_logger(state.get("run_id", ""))
+    run_id = state.get("run_id", "")
+    logger = get_logger(run_id)
 
     if not defended:
         return {"novelty_gaps": [], "rejected_gaps": [], "warnings": []}
 
-    # Reuse Citation Scout's pool when already populated to stay well under 60s total;
-    # otherwise run at most 1 targeted external search.
-    queries: list[str] = []
-    searched_papers: list[ExternalPaper] = []
+    # Always run 2 targeted searches for EVERY gap (cached & deduplicated per run),
+    # even if the Citation Scout pool is already large.
+    query_cache: dict[str, tuple[list[ExternalPaper], list[str]]] = {}
+    all_queries: list[str] = []
     all_warnings: list[str] = []
+    gap_candidates: dict[str, list[ExternalPaper]] = {}
+    gap_queries_map: dict[str, list[str]] = {}
+    all_searched: list[ExternalPaper] = []
 
-    if len(base_pool) < 4 and defended:
-        q = defended[0].gap.title.strip()[:90]
-        if q:
-            queries.append(q)
-            found, _, warns = search_academic_papers(
-                q,
-                limit_per_source=4,
-                relation="novelty_match",
-                include_arxiv=False,
-                cutoff_date=state.get("cutoff_date"),
-            )
-            searched_papers.extend(found)
-            all_warnings.extend(warns)
+    for d in defended:
+        g_queries = _build_gap_queries(d.gap.title, d.gap.problem)
+        gap_queries_map[d.gap.gap_id] = g_queries
+        g_found: list[ExternalPaper] = []
+        for q in g_queries:
+            q_key = q.lower().strip()
+            if q_key not in query_cache:
+                all_queries.append(q)
+                found, _, warns = search_academic_papers(
+                    q,
+                    limit_per_source=4,
+                    relation="novelty_match",
+                    include_arxiv=True,
+                    cutoff_date=state.get("cutoff_date"),
+                )
+                query_cache[q_key] = (found, warns)
+                all_warnings.extend(warns)
+            cached_found, _ = query_cache[q_key]
+            g_found.extend(cached_found)
+        all_searched.extend(g_found)
+        gap_candidates[d.gap.gap_id] = deduplicate_papers(g_found + base_pool)[:10]
 
-    combined = deduplicate_papers(searched_papers + base_pool)[:10]
+    combined = deduplicate_papers(all_searched + base_pool)
     api_map = {p.paper_id: p for p in combined}
     coverage, lit_verified = _assess_retrieval_coverage(len(combined), all_warnings + list(scout.warnings))
 
@@ -188,7 +265,7 @@ def run_novelty_checker(state: dict, *, llm=None) -> dict:
                     retrieval_coverage="none",
                     literature_verified=False,
                     unrelated_count=0,
-                    search_queries=queries,
+                    search_queries=gap_queries_map.get(d.gap.gap_id, []),
                     closest_work=[],
                 )
             )
@@ -196,7 +273,7 @@ def run_novelty_checker(state: dict, *, llm=None) -> dict:
             logger.log_agent(
                 "novelty_checker",
                 step="batch",
-                input_data={"gaps": len(defended), "queries": queries},
+                input_data={"gaps": len(defended), "queries": all_queries},
                 output_data={
                     "statuses": ["not checked"] * len(defended),
                     "retrieval_coverage": "none",
@@ -205,22 +282,32 @@ def run_novelty_checker(state: dict, *, llm=None) -> dict:
             )
         return {"novelty_gaps": checked, "rejected_gaps": rejected, "warnings": all_warnings}
 
-    ext_lines = []
-    for p in combined:
-        yr = f" ({p.year})" if p.year else ""
-        abs_snip = f" — {p.abstract[:200]}" if p.abstract else ""
-        ext_lines.append(f"- paper_id: {p.paper_id} | {p.title}{yr} [{p.source_api}]{abs_snip}")
+    def _format_papers(papers: list[ExternalPaper]) -> str:
+        lines = []
+        for p in papers:
+            yr = f" ({p.year})" if p.year else ""
+            # Send useful abstract lengths (~800 chars, not 200) for accurate overlap judgment
+            abs_snip = f" — {p.abstract[:800].strip()}" if p.abstract else ""
+            lines.append(f"- paper_id: {p.paper_id} | {p.title}{yr} [{p.source_api}]{abs_snip}")
+        return "\n".join(lines)
+
+    ext_wrapped_by_gap = {
+        gid: wrap_external_papers(_format_papers(papers))
+        for gid, papers in gap_candidates.items()
+    }
+    ext_wrapped_all = wrap_external_papers(_format_papers(combined[:12]))
 
     gaps_payload = [
         {"gap_id": d.gap.gap_id, "title": d.gap.title, "problem": d.gap.problem}
         for d in defended
     ]
 
-    ext_wrapped = wrap_external_papers("\n".join(ext_lines))
     is_mocked = hasattr(invoke_structured, "assert_called") or hasattr(invoke_structured, "return_value")
     if llm is None and not is_mocked and len(gaps_payload) > 1:
         conc = get_settings().concurrency_limit
-        checks, telemetry = asyncio.run(_check_novelty_concurrently(gaps_payload, ext_wrapped, conc))
+        checks, telemetry = asyncio.run(
+            _check_novelty_concurrently(gaps_payload, ext_wrapped_by_gap, conc, run_id=run_id)
+        )
         check_map = {c.gap_id: c for c in checks}
     else:
         parsed, telemetry = invoke_structured(
@@ -228,7 +315,7 @@ def run_novelty_checker(state: dict, *, llm=None) -> dict:
             schema=NoveltyBatchOutput,
             variables={
                 "gaps_json": json.dumps(gaps_payload, indent=2),
-                "external_papers": ext_wrapped,
+                "external_papers": ext_wrapped_all,
             },
             temperature=0.1,
             llm=llm,
@@ -237,6 +324,7 @@ def run_novelty_checker(state: dict, *, llm=None) -> dict:
 
     for d in defended:
         gap = d.gap
+        queries = gap_queries_map.get(gap.gap_id, all_queries)
         res = check_map.get(gap.gap_id)
         if res is None:
             checked.append(
@@ -298,14 +386,19 @@ def run_novelty_checker(state: dict, *, llm=None) -> dict:
         elif safe_status == "partial overlap" and "part of this question" not in rationale.lower():
             rationale = f"Related work addresses part of this question. {rationale}"
 
-        if safe_status == "likely solved":
+        if safe_status in ("likely solved", "direct overlap"):
+            stage_reason = (
+                f"Directly overlaps prior work: {rationale}"
+                if safe_status == "direct overlap"
+                else f"Already likely solved by prior work: {rationale}"
+            )
             rejected.append(
                 RejectedGap(
                     gap_id=gap.gap_id,
                     lens_name=gap.lens_name,
                     title=gap.title,
                     stage="novelty_checker",
-                    reason=f"Already likely solved by prior work: {rationale}",
+                    reason=stage_reason,
                     evidence=gap.evidence,
                     closest_work=closest,
                 )
@@ -336,7 +429,7 @@ def run_novelty_checker(state: dict, *, llm=None) -> dict:
             **telemetry,
             input_data={
                 "gap_ids": [d.gap.gap_id for d in defended],
-                "queries": queries,
+                "queries": all_queries,
                 "candidates": len(combined),
             },
             output_data={

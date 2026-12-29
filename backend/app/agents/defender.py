@@ -41,7 +41,7 @@ from app.services.llm import (
     invoke_structured,
     wrap_paper_data,
 )
-from app.services.logger import get_logger
+from app.services.logger import emit_run_event, get_logger
 from app.services.pdf_loader import format_paper_with_pages
 from app.services.verifier import find_relevant_paper_snippets, verify_quote_on_page
 
@@ -71,8 +71,8 @@ DEFENDER_BATCH_PROMPT = ChatPromptTemplate.from_messages([
             "'implicitly covered by the benchmark', 'related feature exists', or 'uses the standard harness'.\n"
             "2. Mentioning a concept ≠ experimentally testing it. Always search the ENTIRE paper — "
             "especially experiments, ablations, and tables — before claiming something wasn't tested. "
-            "Using N repositories ≠ testing unseen non-standard repository structures. Having a general "
-            "ablation ≠ answering a metric- or complexity-stratified question.\n"
+            "Evaluating on a sample of environments/datasets ≠ testing unseen out-of-distribution settings. "
+            "Having a general ablation ≠ answering a narrower stratified or metric-specific question.\n"
             "3. Distinguish missing evaluation from missing functionality (`contradiction_type='untested_not_missing'`).\n"
             "4. Distinguish cross-LLM, cross-benchmark, and cross-domain generalization.\n"
             "5. If `revision_count >= 1`, do NOT return `'revise'` — choose `'survives'` or `'rejected'`.\n"
@@ -160,11 +160,25 @@ async def _defend_gaps_concurrently(
     facts_digest_wrapped: str,
     paper_data_wrapped: str,
     concurrency_limit: int,
+    run_id: str = "",
 ) -> tuple[list[DefenderBatchItem], dict]:
     sem = asyncio.Semaphore(max(1, concurrency_limit))
+    total = len(gaps_payload)
+    completed = 0
+    done_lock = asyncio.Lock()
 
     async def _run_one(gp: dict) -> tuple[DefenderBatchItem, dict, Optional[str]]:
+        nonlocal completed
         async with sem:
+            if run_id:
+                emit_run_event(run_id, "agent_progress", {
+                    "agent": "defender",
+                    "gap_id": gp["gap_id"],
+                    "title": gp.get("title", ""),
+                    "status": "running",
+                    "completed": completed,
+                    "total": total,
+                })
             # Scope Defender to ONLY the passages relevant to THIS gap (searched across ALL pages
             # including tables/ablations/limitations) instead of sending the whole 26k-char paper.
             hits = gp.get("full_paper_hits") or []
@@ -185,8 +199,33 @@ async def _defend_gaps_concurrently(
                     },
                     temperature=0.1,
                 )
+                async with done_lock:
+                    completed += 1
+                    cur_done = completed
+                if run_id:
+                    emit_run_event(run_id, "agent_progress", {
+                        "agent": "defender",
+                        "gap_id": gp["gap_id"],
+                        "title": gp.get("title", ""),
+                        "status": "done",
+                        "completed": cur_done,
+                        "total": total,
+                    })
                 return DefenderBatchItem(gap_id=gp["gap_id"], **res.model_dump(exclude={"gap_id"})), tel, None
             except Exception as exc:
+                async with done_lock:
+                    completed += 1
+                    cur_done = completed
+                if run_id:
+                    emit_run_event(run_id, "agent_progress", {
+                        "agent": "defender",
+                        "gap_id": gp["gap_id"],
+                        "title": gp.get("title", ""),
+                        "status": "failed",
+                        "completed": cur_done,
+                        "total": total,
+                        "error": str(exc)[:140],
+                    })
                 # If ONE gap's call fails, continue the run and mark it not_evaluated (never verified).
                 fallback_item = DefenderBatchItem(
                     gap_id=gp["gap_id"],
@@ -260,7 +299,7 @@ def run_defender(state: dict, *, llm=None) -> dict:
     if llm is None:
         conc = get_settings().concurrency_limit
         reviews, telemetry = asyncio.run(
-            _defend_gaps_concurrently(gaps_payload, facts_wrapped, paper_wrapped, conc)
+            _defend_gaps_concurrently(gaps_payload, facts_wrapped, paper_wrapped, conc, run_id=state.get("run_id", ""))
         )
         review_map = {r.gap_id: r for r in reviews}
         defender_failed_ids = {
@@ -284,8 +323,6 @@ def run_defender(state: dict, *, llm=None) -> dict:
     survived: list[DefendedGap] = []
     to_revise: list[CandidateGap] = []
     rejected: list[RejectedGap] = []
-    # Track pass-0 rejections lacking verified contradictory evidence for zero-gap recovery
-    soft_rejected_candidates: list[tuple[CandidateGap, str]] = []
 
     for gap in gaps_to_review:
         review = review_map.get(gap.gap_id)
@@ -372,8 +409,6 @@ def run_defender(state: dict, *, llm=None) -> dict:
                     evidence=gap.evidence,
                 )
             )
-            if gap.revision_count == 0 and not contradictory_ev and classification not in ("unsupported", "scope_mismatch"):
-                soft_rejected_candidates.append((gap, review.challenge))
         else:
             survived.append(
                 DefendedGap(
@@ -392,25 +427,6 @@ def run_defender(state: dict, *, llm=None) -> dict:
                 )
             )
 
-    # Zero-gap recovery check: if EVERY pass-0 candidate was eliminated without a verified
-    # contradictory quote, send up to 2 most-grounded candidates back for one narrow reformulation
-    # instead of falsely returning zero. Never fabricates new gaps or bypasses verification.
-    recovery_triggered = False
-    if not survived and not to_revise and not already_defended_ids and soft_rejected_candidates:
-        recovery_triggered = True
-        for gap, challenge in soft_rejected_candidates[:2]:
-            to_revise.append(
-                gap.model_copy(
-                    update={
-                        "defender_feedback": (
-                            "Zero-gap recovery review: your previous draft was rejected without a "
-                            "verified contradictory quote. Reformulate into the narrowest concrete, "
-                            f"unanswered sub-question (or keep unaddressed scope explicit). Prior note: {challenge}"
-                        )
-                    }
-                )
-            )
-
     gap_errors = telemetry.pop("gap_errors", [])
     if logger:
         logger.log_agent(
@@ -422,7 +438,6 @@ def run_defender(state: dict, *, llm=None) -> dict:
                 "survived": [d.gap.gap_id for d in survived],
                 "to_revise": [g.gap_id for g in to_revise],
                 "rejected": [{"gap_id": r.gap_id, "reason": r.reason} for r in rejected],
-                "zero_gap_recovery_triggered": recovery_triggered,
                 "gap_errors": gap_errors,
             },
         )

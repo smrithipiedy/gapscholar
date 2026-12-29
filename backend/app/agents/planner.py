@@ -48,11 +48,31 @@ def run_planner(state: dict, *, llm=None) -> dict:
     digest = {
         "title": reader.title,
         "summary": reader.summary,
+        "research_problem": reader.research_problem,
+        "assumptions": reader.assumptions[:6],
+        "baselines": reader.baselines[:8],
         "claims": [c.text for c in reader.claims[:8]],
         "method": [m.text for m in reader.method[:8]],
         "datasets": [d.text for d in reader.datasets[:6]],
         "metrics": [m.text for m in reader.metrics[:6]],
+        "experiments_and_ablations": [
+            f"[p.{e.page}] {e.text}" for e in reader.experiments_and_ablations[:10]
+        ],
+        "experimental_matrix": [
+            {
+                "question": row.research_question,
+                "method": row.method,
+                "variables": row.variables,
+                "population": row.population,
+                "findings": row.findings,
+                "not_established": row.not_established,
+                "page": row.evidence_page,
+            }
+            for row in reader.experimental_matrix[:10]
+        ],
         "limitations": [l.text for l in reader.limitations[:6]],
+        "future_work": [fw.text for fw in reader.future_work[:6]],
+        "conclusions": reader.conclusions,
     }
 
     parsed, telemetry = invoke_structured(

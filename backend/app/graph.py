@@ -105,6 +105,7 @@ class CriticTaskState(TypedDict, total=False):
     citation_scout: CitationScoutOutput
     lens: ReviewLens
     revision_gap: Optional[CandidateGap]  # None on first pass; populated on 1-time revision
+    critic_index: int  # 0, 1, or 2 for UI chip identification
     preferred_provider: Optional[str]  # Round-robin across healthy LLM providers
 
 
@@ -132,6 +133,7 @@ def fan_out_critics(state: GapScholarState) -> list[Send]:
                 "citation_scout": state["citation_scout"],
                 "lens": lens,
                 "revision_gap": None,
+                "critic_index": idx,
                 "preferred_provider": healthy[idx % len(healthy)] if healthy else None,
             },
         )
@@ -151,9 +153,13 @@ def route_after_defender(state: GapScholarState) -> list[Send] | str:
     if not to_revise:
         return "novelty_checker"
 
+    from app.services.llm import get_healthy_providers
+
     lens_by_id = {l.id: l for l in state.get("lenses", [])}
+    healthy = get_healthy_providers()
+    lens_index = {l.id: i for i, l in enumerate(state.get("lenses", []))}
     sends: list[Send] = []
-    for gap in to_revise:
+    for idx, gap in enumerate(to_revise):
         lens = lens_by_id.get(gap.lens_id)
         if lens is None:
             continue
@@ -167,6 +173,8 @@ def route_after_defender(state: GapScholarState) -> list[Send] | str:
                     "citation_scout": state["citation_scout"],
                     "lens": lens,
                     "revision_gap": gap,
+                    "critic_index": lens_index.get(gap.lens_id, idx % 3),
+                    "preferred_provider": healthy[idx % len(healthy)] if healthy else None,
                 },
             )
         )
@@ -216,14 +224,12 @@ def build_gapscholar_graph(
     graph.add_node("novelty_checker", novelty_checker_fn)
     graph.add_node("ranker", ranker_fn)
 
-    # Start with Reader, then fan out Planner and Citation Scout IN PARALLEL
-    # (Citation Scout only needs the paper title & Reader output, not Planner's lenses).
+    # Linear discovery order: Reader -> Planner -> Citation Scout (searches using each lens)
+    # Then fan out 3 Critics in parallel via Send.
     graph.add_edge(START, "reader")
     graph.add_edge("reader", "planner")
-    graph.add_edge("reader", "citation_scout")
-
-    # Join barrier waits for BOTH Planner and Citation Scout, then spawns 3 Critics in parallel
-    graph.add_edge(["planner", "citation_scout"], "dispatch_critics")
+    graph.add_edge("planner", "citation_scout")
+    graph.add_edge("citation_scout", "dispatch_critics")
     graph.add_conditional_edges("dispatch_critics", fan_out_critics, ["critic"])
 
     # LangGraph waits for ALL parallel Critic workers to finish before Defender runs
@@ -244,7 +250,7 @@ def build_gapscholar_graph(
     return graph.compile(checkpointer=checkpointer)
 
 
-def build_stub_graph(*, use_checkpointer: bool = False):
+def build_stub_graph(*, use_checkpointer: bool = False, node_wrapper: Optional[Callable] = None):
     """Convenience builder wired with all 7 stub agents."""
     from app.agents.stubs import (
         stub_citation_scout,
@@ -256,19 +262,22 @@ def build_stub_graph(*, use_checkpointer: bool = False):
         stub_reader,
     )
 
+    def _wrap(name: str, fn: Callable) -> Callable:
+        return node_wrapper(name, fn) if node_wrapper is not None else fn
+
     return build_gapscholar_graph(
-        reader_fn=stub_reader,
-        planner_fn=stub_planner,
-        citation_scout_fn=stub_citation_scout,
-        critic_fn=stub_critic,
-        defender_fn=stub_defender,
-        novelty_checker_fn=stub_novelty_checker,
-        ranker_fn=stub_ranker,
+        reader_fn=_wrap("reader", stub_reader),
+        planner_fn=_wrap("planner", stub_planner),
+        citation_scout_fn=_wrap("citation_scout", stub_citation_scout),
+        critic_fn=_wrap("critic", stub_critic),
+        defender_fn=_wrap("defender", stub_defender),
+        novelty_checker_fn=_wrap("novelty_checker", stub_novelty_checker),
+        ranker_fn=_wrap("ranker", stub_ranker),
         checkpointer=MemorySaver() if use_checkpointer else None,
     )
 
 
-def build_live_graph(*, use_checkpointer: bool = False):
+def build_live_graph(*, use_checkpointer: bool = False, node_wrapper: Optional[Callable] = None):
     """Convenience builder wired with all 7 real agents (Groq / Gemini / OpenRouter)."""
     from app.agents.citation_scout import run_citation_scout
     from app.agents.critic import run_critic
@@ -278,14 +287,17 @@ def build_live_graph(*, use_checkpointer: bool = False):
     from app.agents.ranker import run_ranker
     from app.agents.reader import run_reader
 
+    def _wrap(name: str, fn: Callable) -> Callable:
+        return node_wrapper(name, fn) if node_wrapper is not None else fn
+
     return build_gapscholar_graph(
-        reader_fn=run_reader,
-        planner_fn=run_planner,
-        citation_scout_fn=run_citation_scout,
-        critic_fn=run_critic,
-        defender_fn=run_defender,
-        novelty_checker_fn=run_novelty_checker,
-        ranker_fn=run_ranker,
+        reader_fn=_wrap("reader", run_reader),
+        planner_fn=_wrap("planner", run_planner),
+        citation_scout_fn=_wrap("citation_scout", run_citation_scout),
+        critic_fn=_wrap("critic", run_critic),
+        defender_fn=_wrap("defender", run_defender),
+        novelty_checker_fn=_wrap("novelty_checker", run_novelty_checker),
+        ranker_fn=_wrap("ranker", run_ranker),
         checkpointer=MemorySaver() if use_checkpointer else None,
     )
 

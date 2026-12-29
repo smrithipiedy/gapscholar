@@ -13,7 +13,7 @@ import re
 import time
 from datetime import datetime, timezone
 
-from app.schemas import CitationScoutOutput, ExternalPaper, ParsedPaper, ReaderOutput
+from app.schemas import CitationScoutOutput, ExternalPaper, ParsedPaper, ReaderOutput, ReviewLens
 from app.services.citation_apis import (
     deduplicate_papers,
     fetch_s2_citing_papers,
@@ -51,14 +51,53 @@ def _keywords(text: str) -> set[str]:
     }
 
 
-def _abstract_relevance_score(input_kw: set[str], paper: ExternalPaper) -> tuple[float, int]:
-    """Compare candidate title+abstract keywords against input paper profile keywords."""
-    cand_kw = _keywords(f"{paper.title} {paper.abstract}")
+def _bigrams(text: str) -> set[str]:
+    toks = [t for t in re.findall(r"[a-z]{3,}", (text or "").lower()) if t not in _REL_STOPWORDS]
+    return {f"{toks[i]} {toks[i + 1]}" for i in range(len(toks) - 1)}
+
+
+def _matches_compared_baseline(paper: ExternalPaper, baselines: list[str]) -> Optional[str]:
+    """Return the matched baseline name if a reference paper corresponds to a compared baseline."""
+    if not baselines or paper.relation != "reference":
+        return None
+    title_low = (paper.title or "").lower()
+    haystack = f"{title_low} {(paper.abstract or '').lower()}"
+    for base in baselines:
+        b = re.sub(r"\s+", " ", (base or "").strip())
+        if len(b) < 3:
+            continue
+        b_low = b.lower()
+        if b_low in title_low:
+            return b
+        # Match multi-word baseline names in title/abstract when distinctive tokens match
+        b_tokens = [t for t in re.findall(r"[a-z0-9]{3,}", b_low) if t not in _REL_STOPWORDS]
+        if len(b_tokens) >= 2 and all(t in haystack for t in b_tokens):
+            return b
+    return None
+
+
+def _abstract_relevance_score(
+    input_kw: set[str],
+    input_bigrams: set[str],
+    paper: ExternalPaper,
+) -> tuple[float, int, int]:
+    """Compare candidate title+abstract against input paper using unigrams, bigrams, and title bonus."""
+    cand_text = f"{paper.title} {paper.abstract}"
+    cand_kw = _keywords(cand_text)
     if not input_kw or not cand_kw:
-        return 0.0, 0
-    overlap = len(input_kw & cand_kw)
-    score = overlap / max(1, min(len(input_kw), 25))
-    return round(score, 3), overlap
+        return 0.0, 0, 0
+    uni_overlap = len(input_kw & cand_kw)
+    uni_score = uni_overlap / max(1, min(len(input_kw), 25))
+
+    cand_bg = _bigrams(cand_text)
+    bg_overlap = len(input_bigrams & cand_bg) if input_bigrams and cand_bg else 0
+    bg_score = bg_overlap / max(1, min(len(input_bigrams), 12)) if input_bigrams else 0.0
+
+    title_kw = _keywords(paper.title)
+    title_bonus = min(1.0, len(input_kw & title_kw) / 3.0) if title_kw else 0.0
+
+    score = (0.55 * uni_score) + (0.35 * bg_score) + (0.10 * title_bonus)
+    return round(score, 3), uni_overlap, bg_overlap
 
 
 def _is_input_paper(candidate: ExternalPaper, input_title_norm: str, input_arxiv_id: str) -> bool:
@@ -79,9 +118,13 @@ def _filter_and_log(
     input_title: str,
     input_arxiv_id: str,
     input_kw: set[str],
+    input_bigrams: Optional[set[str]] = None,
+    baselines: Optional[list[str]] = None,
     min_overlap: int = 2,
 ) -> tuple[list[ExternalPaper], list[dict]]:
     input_title_norm = _norm_title(input_title)
+    bg_set = input_bigrams or set()
+    base_list = baselines or []
     kept: list[ExternalPaper] = []
     audit: list[dict] = []
 
@@ -97,8 +140,23 @@ def _filter_and_log(
             })
             continue
 
-        score, overlap = _abstract_relevance_score(input_kw, p)
-        if not p.abstract and overlap < 2:
+        # Always keep the paper's compared baselines from its references.
+        matched_base = _matches_compared_baseline(p, base_list)
+        if matched_base:
+            kept.append(p)
+            audit.append({
+                "paper_id": p.paper_id,
+                "title": p.title[:100],
+                "relation": p.relation,
+                "source_api": p.source_api,
+                "action": "kept",
+                "reason": f"kept compared baseline reference ({matched_base})",
+                "score": 1.0,
+            })
+            continue
+
+        score, overlap, bg_overlap = _abstract_relevance_score(input_kw, bg_set, p)
+        if not p.abstract and overlap < 2 and bg_overlap == 0:
             audit.append({
                 "paper_id": p.paper_id,
                 "title": p.title[:100],
@@ -110,14 +168,15 @@ def _filter_and_log(
             })
             continue
 
-        if overlap < min_overlap:
+        # Keep if combined unigram+bigram relevance passes threshold
+        if overlap < min_overlap and bg_overlap == 0 and score < 0.14:
             audit.append({
                 "paper_id": p.paper_id,
                 "title": p.title[:100],
                 "relation": p.relation,
                 "source_api": p.source_api,
                 "action": "dropped",
-                "reason": f"irrelevant abstract (keyword overlap={overlap} < {min_overlap})",
+                "reason": f"irrelevant abstract (overlap={overlap}, bigrams={bg_overlap}, score={score})",
                 "score": score,
             })
             continue
@@ -129,18 +188,39 @@ def _filter_and_log(
             "relation": p.relation,
             "source_api": p.source_api,
             "action": "kept",
-            "reason": f"relevant abstract (keyword overlap={overlap}, score={score})",
+            "reason": f"relevant abstract (overlap={overlap}, bigrams={bg_overlap}, score={score})",
             "score": score,
         })
 
     return kept, audit
 
 
-def _build_queries(paper: ParsedPaper, reader: ReaderOutput) -> list[str]:
-    title_clean = re.sub(r"\s+", " ", (reader.title or paper.title or "")).strip()
-    if title_clean:
-        return [title_clean[:120]]
-    return []
+def _build_queries(
+    paper: ParsedPaper,
+    reader: ReaderOutput,
+    lenses: Optional[list[ReviewLens]] = None,
+) -> list[str]:
+    queries: list[str] = []
+    seen_norm: set[str] = set()
+
+    def _add(q: str) -> None:
+        cleaned = re.sub(r"\s+", " ", (q or "")).strip()[:120]
+        key = cleaned.lower()
+        if cleaned and key not in seen_norm:
+            seen_norm.add(key)
+            queries.append(cleaned)
+
+    title_clean = reader.title or paper.title or ""
+    _add(title_clean)
+
+    # Search using each Planner lens so literature covers the exact review angles
+    title_anchor = " ".join(re.findall(r"[A-Za-z0-9\-]+", title_clean)[:4])
+    for lens in (lenses or [])[:3]:
+        lens_terms = f"{lens.name} {lens.description}"
+        lens_kw = " ".join(sorted(_keywords(lens_terms))[:5])
+        if lens_kw:
+            _add(f"{title_anchor} {lens_kw}".strip())
+    return queries
 
 
 def run_citation_scout(state: dict) -> dict:
@@ -149,8 +229,9 @@ def run_citation_scout(state: dict) -> dict:
 
     paper: ParsedPaper = state["paper"]
     reader: ReaderOutput = state["reader_output"]
+    lenses: list[ReviewLens] = state.get("lenses", [])
     cutoff_date: str | None = state.get("cutoff_date")
-    queries = _build_queries(paper, reader)
+    queries = _build_queries(paper, reader, lenses)
 
     input_title = reader.title or paper.title or ""
     input_arxiv_id = _extract_arxiv_id(paper.source)
@@ -162,6 +243,7 @@ def run_citation_scout(state: dict) -> dict:
         *[m.text for m in reader.method[:4]],
     ])
     input_kw = _keywords(input_profile_text)
+    input_bigrams = _bigrams(input_profile_text)
 
     raw_related: list[ExternalPaper] = []
     raw_references: list[ExternalPaper] = []
@@ -212,6 +294,8 @@ def run_citation_scout(state: dict) -> dict:
         input_title=input_title,
         input_arxiv_id=input_arxiv_id,
         input_kw=input_kw,
+        input_bigrams=input_bigrams,
+        baselines=reader.baselines,
     )
 
     related_papers = [p for p in kept_all if p.relation == "related"][:10]

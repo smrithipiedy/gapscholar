@@ -54,11 +54,12 @@ CRITIC_PROMPT = ChatPromptTemplate.from_messages([
             "7. Distinguish evaluation dimensions precisely: cross-LLM/backbone generalization ≠ cross-benchmark\n"
             "   generalization ≠ cross-domain generalization. Do not claim an evaluation is absent when a narrower\n"
             "   related experiment (ablation, correlation, human eval, case study, error analysis) exists.\n"
-            "8. For ranking/prioritization modules: distinguish deterministic scoring formulas from upstream LLM\n"
-            "   variability and propose controlled experiments isolating each source — do not repeat existing\n"
-            "   correlation or ablation studies.\n"
-            "9. For iterative/rebuttal/refinement modules: distinguish overall effectiveness from category-wise\n"
-            "   error-correction effectiveness; inspect existing ablations, retention stats, and error analyses.\n"
+            "8. When a paper evaluates a multi-stage or scored pipeline, distinguish deterministic scoring "
+            "logic from variability introduced by stochastic or upstream components, and avoid repeating "
+            "existing correlation or ablation analyses.\n"
+            "9. When a paper evaluates an iterative refinement or correction mechanism, distinguish overall "
+            "performance from fine-grained error-category effectiveness and check existing ablations and "
+            "error analyses before claiming evaluation is absent.\n"
             "10. Classify `output_type`: 'research_gap' (unanswered scientific question), "
             "'improvement_opportunity' (practical engineering/method improvement), or "
             "'research_hypothesis' (plausible hypothesis needing more evidence).\n"
@@ -143,7 +144,8 @@ def _format_external_pool(scout: CitationScoutOutput) -> tuple[str, set[str]]:
     for p in pool[:14]:
         valid_ids.add(p.paper_id)
         yr = f" ({p.year})" if p.year else ""
-        lines.append(f"- paper_id: {p.paper_id} | {p.title}{yr} [{p.source_api}]")
+        abs_snip = f" | Abstract: {p.abstract[:260].strip()}" if p.abstract else ""
+        lines.append(f"- paper_id: {p.paper_id} | {p.title}{yr} [{p.source_api}]{abs_snip}")
     return "\n".join(lines), valid_ids
 
 

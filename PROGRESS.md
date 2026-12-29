@@ -35,6 +35,78 @@
   - `frontend/src/App.jsx`: Displays `Research Gap` / `Improvement` / `Hypothesis` badge on each card.
   - `backend/tests/test_regression_swe_agent.py`: Added SWE-agent regression tests covering Experimental Coverage Matrix, `partially_addressed` reformulation, `related_but_not_evaluated` preservation, vague implicit-rejection downgrade, zero-gap recovery, distinct question separation, `output_type` preservation, and non-overclaiming novelty phrasing.
 
+## Numbered Improvements
+
+### 1. Code/Test Fixes, Per-Provider Rate Limiting & Crash Prevention (`AUDIT.md`)
+- **Broken code fixed** (`backend/app/services/citation_apis.py`):
+  - Defined missing `_GLOBAL_RATE_LIMITER = _GlobalRateLimiter()` before `_PROVIDER_API_LIMITERS`.
+  - Fixed stray indentation on `params = {` inside `search_semantic_scholar`.
+  - Removed 4 duplicate `fetch_s2_references` definitions (1 remains).
+- **Offline test isolation & test fixes**:
+  - `backend/tests/conftest.py`: Added autouse `_block_network_calls` fixture blocking all non-loopback `socket.socket.connect` calls (allowing loopback for Windows `ProactorEventLoop` / FastAPI `TestClient`) and blocking `httpx.Client.send` & `httpx.AsyncClient.send`.
+  - Fixed `test_citation_rate_limit.py` (patched `_wait_for_api_provider`), `test_llm_fallback.py` (added `provider=""`, numeric RPM/TPM/`llm_max_output_tokens`, and `test_fit_variables_trims_gemini_prompt_for_groq_8k_tpm`), and switched Defender mocks in `test_agents.py`, `test_regression_diagpaper.py`, and `test_regression_swe_agent.py` to `AsyncMock` on `defender.ainvoke_structured`.
+- **Dynamic prompt budgeting & sliding-window RPM/TPM limiters** (`config.py`, `llm.py`, `logger.py`):
+  - Added configurable limits: Gemini (`15 RPM` / `250,000 TPM`), Groq (`30 RPM` / `8,000 TPM`), OpenRouter (`20 RPM` / `100,000 TPM`), and `llm_max_output_tokens=1800`.
+  - Recalculates `system + input + max_output_tokens <= provider_tpm` on every attempt **including fallbacks** (`_fit_variables_to_provider`) to prevent HTTP `413` errors on Gemini → Groq fallback.
+  - Passed `max_tokens` / `max_output_tokens` to all LLM clients and logged `prompt_tokens`, `completion_tokens`, and `total_tokens` in `RunLogger.log_call()`.
+- **Passage-scoped Defender & per-gap error resilience** (`defender.py`, `novelty_checker.py`):
+  - Scoped each concurrent Defender call to only gap-relevant passages via `find_relevant_paper_snippets()` across all pages including tables/ablations/limitations (~2.6k–3.4k tokens/gap).
+  - Wrapped per-gap calls in `try/except` so a single failure continues the run (failed Novelty Checker gaps marked `"not checked"`).
+  - Fixed duplicate `gap_id` kwarg on `DefenderBatchItem` / `NoveltyBatchItem`.
+- **Verification**:
+  - `pytest backend/tests -v`: `46 passed in 2.27s` (with network calls blocked).
+  - Live run `complete-2602-11607` (`https://arxiv.org/pdf/2602.11607`): exited `0`, `errors: None`, `274.02s`, `83,783` tokens, `24` LLM calls, **0 HTTP 413/429 crashes** (revision Critics waited safely on Groq's `8,000 TPM` sliding window because `route_after_defender()` did not yet spread `preferred_provider`).
+
+### 2. Universal Research Paper URL Ingestion System
+- **New service** (`backend/app/services/paper_ingestion.py`):
+  1. **Publisher / library identification:** `identify_publisher()` recognizes 30+ publishers, preprint servers, and libraries (arXiv, PubMed Central, PubMed, Europe PMC, bioRxiv, medRxiv, ACL Anthology, OpenReview, PMLR, Nature, Springer, Elsevier/ScienceDirect, IEEE Xplore, ACM Digital Library, Wiley, Taylor & Francis, Oxford Academic, Cambridge Core, SAGE, PLOS, Frontiers, MDPI, Cell Press, Science, PNAS, JSTOR, SSRN, Zenodo, HAL, Semantic Scholar, OpenAlex, DOI Resolver, Direct PDF).
+  2. **DOI & metadata extraction:** Extracts normalized DOIs, arXiv IDs, PMCIDs, PMIDs, titles, authors, year, venue, and declared XML/HTML/PDF links from URLs, Highwire/Dublin Core `<meta>` tags, and JSON-LD.
+  3. **Full-text XML / HTML parsing:** `parse_jats_xml()` (fixed `given-names surname` author ordering) and `parse_fulltext_html()` (rejects paywall/login/bot-challenge pages; requires substantial multi-section body text) paginate content into `[Page N]` `ParsedPaper` objects for unchanged quote verification.
+  4. **Authorized open-access lookup:** `find_open_access_candidates()` checks Europe PMC, arXiv, OpenAlex, Semantic Scholar (`openAccessPdf`), and Unpaywall (only when `OPENALEX_EMAIL` is configured).
+  5. **Accessible PDF fallback:** Uses existing `verify_pdf_bytes()` and `parse_pdf_bytes()` for direct PDFs, arXiv `/abs/` → `/pdf/`, `citation_pdf_url` metadata links, and discovered OA PDFs.
+  6. **Restricted-paper handling:** Raises `RestrictedPaperError` on paywalls, `401`/`403`/`451`, or CAPTCHA/bot gates when no authorized OA version exists — never bypassing them — asking the user to upload a copy they are authorized to use.
+- **Schema, API & frontend integration**:
+  - `backend/app/schemas.py`: Added optional `PaperIngestionInfo` on `ParsedPaper`.
+  - `backend/app/main.py`: `_load_paper()` uses `ingest_paper_from_url()`, returns HTTP `403` for `RestrictedPaperError`, and emits `ingestion` metadata in the SSE `start` event.
+  - `frontend/src/App.jsx`: Updated URL input label/placeholder/hint and logs publisher, DOI, `source_type`, and OA source in the live activity log.
+- **Tests & verification**:
+  - Added `backend/tests/test_paper_ingestion.py` (26 offline unit tests covering all 6 steps, paywall/bot-gate refusal, SSRF protection, and HTTP `403` API response).
+  - `pytest backend/tests -v`: **`72 passed in 1.77s`** (network calls blocked).
+  - `npm --prefix frontend run build`: **`✓ built in 816ms`**.
+
+### 3. Fix Research Quality
+- **Novelty Checker** (`backend/app/agents/novelty_checker.py`):
+  - Always runs **2 distinct targeted searches for EVERY gap**, even when the Citation Scout pool is large, with per-run query caching and deduplication.
+  - Sends useful abstract lengths (`800` chars instead of `200`).
+  - Rejects both `"direct overlap"` and `"likely solved"`.
+- **Citation Scout after Planner + lens-guided search** (`backend/app/graph.py`, `backend/app/agents/citation_scout.py`):
+  - Reordered graph to `Reader → Planner → Citation Scout → dispatch_critics → Critics (×3 parallel)` so Citation Scout searches using the paper title AND each Planner lens.
+  - Also spreads revision Critics across healthy LLM providers in `route_after_defender()`.
+  - **Always keeps compared baselines from references** (`_matches_compared_baseline()` checks `reader.baselines` against reference titles/abstracts).
+  - Improved relevance filtering beyond raw keyword overlap using weighted unigram overlap + bigram phrase overlap + title bonus.
+- **Critics & Planner context** (`backend/app/agents/critic.py`, `backend/app/agents/planner.py`):
+  - Gives Critics short abstracts (`260` chars) of related/reference/citing papers.
+  - Includes `research_problem`, `assumptions`, `baselines`, `experiments_and_ablations`, `experimental_matrix`, `future_work`, and `conclusions` in Planner's input digest.
+- **Zero-gap recovery removed & generalized prompts** (`backend/app/agents/defender.py`, `backend/app/agents/critic.py`):
+  - Removed zero-gap recovery block completely from Defender; returning zero gaps is allowed.
+  - Replaced test-paper-specific wording in Critic rules 8–9 and Defender rule 2 with general scientific-review instructions.
+
+### 4. Make Parallel Work Visible
+- **Off-event-loop execution & accurate `start`/`done`/`failed` events** (`backend/app/main.py`, `backend/app/services/logger.py`, `backend/app/graph.py`):
+  - Runs both `/api/runs` and `/api/analyze` off the FastAPI event loop via background threads (`asyncio.Queue` for `/api/analyze`).
+  - Added `RunLogger.event_sink` + `emit_run_event()` and `_make_event_node_wrapper()` so every LangGraph node emits real `running`, `done`, and `failed` SSE events (including `critic_index`, `lens_id`, `lens_name`, and `is_revision`).
+  - Defender and Novelty Checker emit live per-gap `agent_progress` events (`completed/total`, `gap_id`, `status`).
+  - Defender's `running` event is emitted strictly when the Defender node starts (after all Critics finish).
+  - `build_live_graph()` and `build_stub_graph()` accept optional `node_wrapper`.
+- **Frontend refresh recovery & parallel chips** (`frontend/src/App.jsx`):
+  - Switched `handleAnalyze()` to `POST /api/runs` + `GET /api/runs/{id}/events` with `sessionStorage` recovery on page refresh via `GET /api/runs/{id}`.
+  - Displays 3 separate Critic chips (`4a. Critic 1`, `4b. Critic 2`, `4c. Critic 3`) labeled with their Planner lens names.
+  - Displays per-gap progress for Defender and Novelty Checker, keeping Defender `Waiting...` until all Critics complete.
+- **Tests & verification**:
+  - Added `backend/tests/test_research_quality.py` (6 tests covering Planner digest, lens-guided Citation Scout + baseline preservation, Critic abstracts, Novelty 2-search + 800-char abstracts + `direct overlap` rejection, zero-gap allowance, and SSE ordering where Defender waits for Critics).
+  - `pytest backend/tests -v`: **`78 passed in 2.47s`** (network calls blocked).
+  - `npm --prefix frontend run build`: **`✓ built in 477ms`**.
+
 ## Known Limitations
 - Complex multi-column PDF tables extracted as plain text via PyMuPDF can occasionally split headers from numeric cells.
 - On Groq's 8,000 TPM free tier, long papers rely on chunking and automatic fallback to Gemini / OpenRouter when configured.

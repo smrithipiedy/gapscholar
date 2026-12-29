@@ -8,7 +8,7 @@ import time
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from app.config import get_settings
 from app.schemas import AgentLogEntry
@@ -33,16 +33,30 @@ def _to_jsonable(value: Any) -> Any:
 class RunLogger:
     """Thread-safe per-run logger that persists structured JSON to backend/logs/."""
 
-    def __init__(self, run_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
+    def __init__(
+        self,
+        run_id: str,
+        metadata: Optional[dict[str, Any]] = None,
+        event_sink: Optional[Callable[[str, dict[str, Any]], None]] = None,
+    ) -> None:
         self.run_id = run_id
         self.started_at = _utc_now_iso()
         self.t0 = time.perf_counter()
         self.metadata = _to_jsonable(metadata or {})
         self.entries: list[AgentLogEntry] = []
         self.calls: list[dict[str, Any]] = []
+        self._event_sink = event_sink
         self._lock = threading.Lock()
         settings = get_settings()
         self.path: Path = settings.logs_dir / f"{run_id}.json"
+
+    def emit_event(self, event: str, data: dict[str, Any]) -> None:
+        sink = self._event_sink
+        if sink is not None:
+            try:
+                sink(event, data)
+            except Exception:
+                pass
 
     def log_call(
         self,
@@ -195,3 +209,10 @@ def unregister_logger(run_id: str) -> None:
         _ACTIVE_LOGGER.set(None)
     with _REG_LOCK:
         _LOGGER_REGISTRY.pop(run_id, None)
+
+
+def emit_run_event(run_id: str, event: str, data: dict[str, Any]) -> None:
+    """Safely emit a live SSE event for a run if a logger with an event sink is registered."""
+    lg = get_logger(run_id)
+    if lg is not None:
+        lg.emit_event(event, data)

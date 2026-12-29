@@ -4,11 +4,15 @@ const PIPELINE_AGENTS = [
   { id: "reader", label: "1. Reader" },
   { id: "planner", label: "2. Planner" },
   { id: "citation_scout", label: "3. Citation Scout" },
-  { id: "critic", label: "4. Critics (×3)" },
+  { id: "critic_0", label: "4a. Critic 1" },
+  { id: "critic_1", label: "4b. Critic 2" },
+  { id: "critic_2", label: "4c. Critic 3" },
   { id: "defender", label: "5. Defender" },
   { id: "novelty_checker", label: "6. Novelty" },
   { id: "ranker", label: "7. Ranker" },
 ];
+
+const ACTIVE_RUN_KEY = "gapscholar_active_run_id";
 
 function confidenceBadgeClass(level) {
   if (level === "high") return "ok";
@@ -34,7 +38,8 @@ export default function App() {
   const [error, setError] = useState("");
 
   const [agentStatuses, setAgentStatuses] = useState({});
-  const [activeAgents, setActiveAgents] = useState([]);
+  const [lensNames, setLensNames] = useState({});
+  const [gapProgress, setGapProgress] = useState({});
   const [activityLog, setActivityLog] = useState([]);
   const [result, setResult] = useState(null);
   const [baseline, setBaseline] = useState(null);
@@ -86,11 +91,155 @@ export default function App() {
     return fd;
   }
 
+  function applySseEvent(eventName, payload) {
+    if (eventName === "start") {
+      setLiveModel({
+        state: payload.model_state || "running",
+        model: payload.model || "",
+        provider: payload.provider || "",
+      });
+      const ing = payload.ingestion;
+      const ingNote = ing
+        ? ` [${ing.publisher}${ing.doi ? ` · DOI ${ing.doi}` : ""} · ${ing.source_type}${ing.oa_source ? ` via ${ing.oa_source}` : ""}]`
+        : "";
+      setActivityLog((prev) => [
+        ...prev,
+        `Started run ${payload.run_id} — "${payload.paper_title}" (${payload.num_pages} pages)${ingNote}`,
+      ]);
+    } else if (eventName === "lenses") {
+      const map = {};
+      (payload.lenses || []).forEach((l, i) => {
+        map[`critic_${i}`] = l.name;
+      });
+      setLensNames(map);
+    } else if (eventName === "agent_update") {
+      if (payload.model) {
+        setLiveModel({
+          state: payload.model_state || "running",
+          model: payload.model,
+          provider: payload.provider || "",
+        });
+      }
+      const chipId =
+        payload.agent === "critic" && payload.critic_index !== undefined
+          ? `critic_${payload.critic_index}`
+          : payload.agent;
+      setAgentStatuses((prev) => ({
+        ...prev,
+        [chipId]: { status: payload.status, message: payload.message },
+      }));
+      if (payload.status === "done" || payload.status === "failed") {
+        setActivityLog((prev) => [
+          ...prev,
+          `[${chipId}] ${payload.message} (${payload.tokens ?? 0} tokens, ${((payload.elapsed_ms ?? 0) / 1000).toFixed(1)}s)`,
+        ]);
+      } else if (payload.status === "running") {
+        setActivityLog((prev) => [...prev, `[${chipId}] ${payload.message}`]);
+      }
+    } else if (eventName === "agent_progress") {
+      setGapProgress((prev) => ({
+        ...prev,
+        [payload.agent]: {
+          completed: payload.completed,
+          total: payload.total,
+          status: payload.status,
+          gap_id: payload.gap_id,
+        },
+      }));
+      if (payload.status === "done" || payload.status === "failed") {
+        setActivityLog((prev) => [
+          ...prev,
+          `[${payload.agent}] ${payload.completed}/${payload.total} — ${payload.gap_id}: ${payload.status}${payload.error ? ` (${payload.error})` : ""}`,
+        ]);
+      }
+    } else if (eventName === "result") {
+      setResult(payload);
+      try { sessionStorage.removeItem(ACTIVE_RUN_KEY); } catch {}
+      const parts = (payload.model || "").split(":");
+      setLiveModel((prev) => ({
+        state: "ready",
+        provider: parts.length > 1 ? parts[0] : prev.provider,
+        model: parts.length > 1 ? parts.slice(1).join(":") : payload.model,
+      }));
+      fetch(`/api/logs/${payload.run_id}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((logData) => setRunLog(logData))
+        .catch(() => {});
+    } else if (eventName === "error") {
+      try { sessionStorage.removeItem(ACTIVE_RUN_KEY); } catch {}
+      setLiveModel((prev) => ({
+        state: "error",
+        model: payload.model || prev.model,
+        provider: payload.provider || prev.provider,
+      }));
+      setError(payload.message || "Pipeline failed.");
+    }
+  }
+
+  async function subscribeToRun(runId) {
+    const resp = await fetch(`/api/runs/${runId}/events`);
+    if (!resp.ok) {
+      throw new Error(`Could not stream run events (HTTP ${resp.status})`);
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop() || "";
+
+      for (const frame of frames) {
+        const lines = frame.split("\n");
+        let eventName = "message";
+        let dataRaw = "";
+        for (const line of lines) {
+          if (line.startsWith("event:")) eventName = line.slice(6).trim();
+          if (line.startsWith("data:")) dataRaw += line.slice(5).trim();
+        }
+        if (!dataRaw) continue;
+        applySseEvent(eventName, JSON.parse(dataRaw));
+      }
+    }
+  }
+
+  // Recover an in-progress or completed run after a page refresh.
+  useEffect(() => {
+    let savedId = null;
+    try { savedId = sessionStorage.getItem(ACTIVE_RUN_KEY); } catch {}
+    if (!savedId) return;
+    fetch(`/api/runs/${savedId}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((rec) => {
+        if (!rec) {
+          try { sessionStorage.removeItem(ACTIVE_RUN_KEY); } catch {}
+          return;
+        }
+        setAgentStatuses({});
+        setLensNames({});
+        setGapProgress({});
+        setActivityLog([]);
+        if (rec.status === "running") {
+          setRunning(true);
+          subscribeToRun(savedId)
+            .catch((err) => setError(err.message || "Lost connection to run."))
+            .finally(() => setRunning(false));
+        } else {
+          (rec.events || []).forEach((ev) => applySseEvent(ev.event, ev.data));
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   async function handleAnalyze(e) {
     e.preventDefault();
     setError("");
     if (!file && !url.trim()) {
-      setError("Please upload a PDF file or enter a public PDF / arXiv link.");
+      setError("Please upload a PDF file or enter a public research paper link.");
       return;
     }
 
@@ -98,14 +247,17 @@ export default function App() {
     setResult(null);
     setRunLog(null);
     setAgentStatuses({});
-    setActiveAgents(["reader"]);
+    setLensNames({});
+    setGapProgress({});
     setActivityLog([]);
     setActiveTab("gaps");
 
     try {
-      const resp = await fetch("/api/analyze", {
+      const fd = buildFormData();
+      fd.append("mode", "full");
+      const resp = await fetch("/api/runs", {
         method: "POST",
-        body: buildFormData(),
+        body: fd,
       });
 
       if (!resp.ok) {
@@ -113,101 +265,9 @@ export default function App() {
         throw new Error(errBody.detail || `Server returned HTTP ${resp.status}`);
       }
 
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        const frames = buffer.split("\n\n");
-        buffer = frames.pop() || "";
-
-        for (const frame of frames) {
-          const lines = frame.split("\n");
-          let eventName = "message";
-          let dataRaw = "";
-          for (const line of lines) {
-            if (line.startsWith("event:")) eventName = line.slice(6).trim();
-            if (line.startsWith("data:")) dataRaw += line.slice(5).trim();
-          }
-          if (!dataRaw) continue;
-          const payload = JSON.parse(dataRaw);
-
-          if (eventName === "start") {
-            setLiveModel({
-              state: payload.model_state || "running",
-              model: payload.model || "",
-              provider: payload.provider || "",
-            });
-            const ing = payload.ingestion;
-            const ingNote = ing
-              ? ` [${ing.publisher}${ing.doi ? ` · DOI ${ing.doi}` : ""} · ${ing.source_type}${ing.oa_source ? ` via ${ing.oa_source}` : ""}]`
-              : "";
-            setActivityLog((prev) => [
-              ...prev,
-              `Started run ${payload.run_id} — "${payload.paper_title}" (${payload.num_pages} pages)${ingNote}`,
-            ]);
-          } else if (eventName === "agent_update") {
-            if (payload.model) {
-              setLiveModel({
-                state: payload.model_state || "running",
-                model: payload.model,
-                provider: payload.provider || "",
-              });
-            }
-            setAgentStatuses((prev) => ({
-              ...prev,
-              [payload.agent]: { status: payload.status, message: payload.message },
-            }));
-            // Show overlapping parallel agents running together in real time.
-            setActiveAgents((prev) => {
-              const next = new Set(prev.filter((id) => id !== payload.agent));
-              if (payload.agent === "reader") {
-                next.add("planner");
-                next.add("citation_scout");
-              } else if (payload.agent === "dispatch_critics") {
-                next.add("critic");
-              } else if (payload.agent === "critic") {
-                next.add("defender");
-              } else if (payload.agent === "defender") {
-                next.add("novelty_checker");
-              } else if (payload.agent === "novelty_checker") {
-                next.add("ranker");
-              } else if (payload.agent === "ranker") {
-                next.clear();
-              }
-              return Array.from(next);
-            });
-            setActivityLog((prev) => [
-              ...prev,
-              `[${payload.agent}] ${payload.message} (${payload.tokens} tokens, ${(payload.elapsed_ms / 1000).toFixed(1)}s)`,
-            ]);
-          } else if (eventName === "result") {
-            setResult(payload);
-            setActiveAgents([]);
-            const parts = (payload.model || "").split(":");
-            setLiveModel({
-              state: "ready",
-              provider: parts.length > 1 ? parts[0] : liveModel.provider,
-              model: parts.length > 1 ? parts.slice(1).join(":") : payload.model,
-            });
-            fetch(`/api/logs/${payload.run_id}`)
-              .then((r) => (r.ok ? r.json() : null))
-              .then((logData) => setRunLog(logData))
-              .catch(() => {});
-          } else if (eventName === "error") {
-            setLiveModel({
-              state: "error",
-              model: payload.model || liveModel.model,
-              provider: payload.provider || liveModel.provider,
-            });
-            setError(payload.message || "Pipeline failed.");
-          }
-        }
-      }
+      const { run_id } = await resp.json();
+      try { sessionStorage.setItem(ACTIVE_RUN_KEY, run_id); } catch {}
+      await subscribeToRun(run_id);
     } catch (err) {
       setError(err.message || "Request failed.");
     } finally {
@@ -394,12 +454,29 @@ export default function App() {
           <div className="pipeline-steps">
             {PIPELINE_AGENTS.map((a) => {
               const info = agentStatuses[a.id];
-              const isActive = running && activeAgents.includes(a.id) && !info;
-              const cls = info ? "done" : isActive ? "active" : "";
+              const prog = gapProgress[a.id];
+              const status = info?.status || "waiting";
+              const cls =
+                status === "done"
+                  ? "done"
+                  : status === "running"
+                  ? "active"
+                  : status === "failed"
+                  ? "bad"
+                  : "";
+              const label = lensNames[a.id] ? `${a.label}: ${lensNames[a.id]}` : a.label;
+              let sub = "Idle";
+              if (status === "done") sub = prog?.total ? `Done (${prog.completed}/${prog.total})` : "Done";
+              else if (status === "failed") sub = "Failed";
+              else if (status === "running") {
+                sub = prog?.total ? `Running (${prog.completed}/${prog.total} gaps)...` : "Running...";
+              } else if (running) {
+                sub = "Waiting...";
+              }
               return (
                 <div key={a.id} className={`step-chip ${cls}`}>
-                  <strong>{a.label}</strong>
-                  <span>{info ? "Done" : isActive ? "Running..." : running ? "Waiting..." : "Idle"}</span>
+                  <strong>{label}</strong>
+                  <span>{sub}</span>
                 </div>
               );
             })}
