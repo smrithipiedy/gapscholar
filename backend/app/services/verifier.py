@@ -111,8 +111,71 @@ def verify_quote_on_page(paper: ParsedPaper, page_num: int, quote: str, min_char
     return False, f"Quote not found verbatim on page {page_num}."
 
 
+def match_quote_in_paper(
+    paper: ParsedPaper,
+    page_num: int,
+    quote: str,
+    min_chars: int = 12,
+) -> tuple[bool, int, str, str]:
+    """Deterministic code-only quote matcher & repairer (NO extra LLM call!).
+
+    Returns (verified, resolved_page, resolved_quote, note):
+    1. Exact/normalized/ellipsis/token match on `page_num`.
+    2. Unique exact match on another page (auto-corrects off-by-one page number).
+    3. High-overlap (>=0.85 token containment) sentence match on `page_num`, returning
+       the ACTUAL verbatim PDF sentence so nothing is ever fabricated.
+    """
+    ok, note = verify_quote_on_page(paper, page_num, quote, min_chars=min_chars)
+    if ok:
+        return True, page_num, quote, note
+
+    norm_quote = _strip_edge_punctuation(normalize_for_match(quote))
+    if len(norm_quote) < min_chars:
+        return False, page_num, quote, note
+
+    # 2. Check other pages for exact verbatim match
+    hits: list[int] = []
+    for p in paper.pages:
+        if p.page != page_num and norm_quote in normalize_for_match(p.text):
+            hits.append(p.page)
+    if len(hits) == 1:
+        return True, hits[0], quote, f"Auto-corrected page from {page_num} to {hits[0]} (exact verbatim match)."
+
+    # 3. High-containment sentence match on the cited page (never fabricates text)
+    q_tokens = set(re.findall(r"[a-z0-9]{3,}", norm_quote))
+    if 1 <= page_num <= len(paper.pages) and len(q_tokens) >= 4:
+        raw_page = paper.pages[page_num - 1].text
+        sentences = re.split(r"(?<=[.!?])\s+|\n+", raw_page)
+        best_sent = ""
+        best_ratio = 0.0
+        for sent in sentences:
+            s_clean = sent.strip()
+            if len(s_clean) < min_chars or len(s_clean) > 400:
+                continue
+            s_tokens = set(re.findall(r"[a-z0-9]{3,}", normalize_for_match(s_clean)))
+            if not s_tokens:
+                continue
+            ratio = len(q_tokens & s_tokens) / len(q_tokens)
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_sent = s_clean
+        if best_ratio >= 0.85 and best_sent:
+            return True, page_num, best_sent, f"Matched actual verbatim sentence on page {page_num} (overlap={best_ratio:.2f})."
+
+    return False, page_num, quote, note
+
+
+def quote_supports_claim(quote: str, claim_text: str) -> bool:
+    """Quick deterministic check that a quote shares substantive terms with the claim it supports."""
+    q_toks = {t for t in re.findall(r"[a-z]{4,}", normalize_for_match(quote)) if t not in _STOPWORDS}
+    c_toks = {t for t in re.findall(r"[a-z]{4,}", normalize_for_match(claim_text)) if t not in _STOPWORDS}
+    if not q_toks or not c_toks:
+        return True
+    return len(q_toks & c_toks) >= 1
+
+
 def verify_evidence_list(paper: ParsedPaper, evidence: list[EvidenceItem]) -> tuple[list[EvidenceItem], bool, str]:
-    """Verify every EvidenceItem in a gap's evidence list.
+    """Verify every EvidenceItem in a gap's evidence list (with deterministic code-only repair).
 
     Returns (updated_evidence, all_passed, failure_reason).
     Per project rule: if ANY quote fails verification, the gap is rejected.
@@ -125,9 +188,9 @@ def verify_evidence_list(paper: ParsedPaper, evidence: list[EvidenceItem]) -> tu
     all_passed = True
 
     for item in evidence:
-        ok, note = verify_quote_on_page(paper, item.page, item.quote)
+        ok, resolved_page, resolved_quote, note = match_quote_in_paper(paper, item.page, item.quote)
         updated.append(
-            item.model_copy(update={"verified": ok, "match_note": note})
+            item.model_copy(update={"page": resolved_page, "quote": resolved_quote, "verified": ok, "match_note": note})
         )
         if not ok:
             all_passed = False
@@ -159,8 +222,23 @@ def sanitize_novelty_label(label: str) -> str:
     low = (label or "").strip().lower()
     if "proven" in low or low in ("novel", "definitely novel", "confirmed novel", "no match"):
         return "no match found"
-    if low in ("no match found", "partial overlap", "direct overlap", "likely solved", "not checked"):
+    if low in (
+        "no match found",
+        "partial overlap",
+        "direct overlap",
+        "likely solved",
+        "not checked",
+        "already solved",
+        "partly covered",
+        "none found in searched sources",
+    ):
         return low
+    if "already" in low:
+        return "already solved"
+    if "partly" in low:
+        return "partly covered"
+    if "none found" in low:
+        return "none found in searched sources"
     if "direct" in low:
         return "direct overlap"
     if "solved" in low or "exists" in low:

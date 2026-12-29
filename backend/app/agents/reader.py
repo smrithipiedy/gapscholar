@@ -8,6 +8,7 @@ from langchain_core.prompts import ChatPromptTemplate
 
 from app.config import get_settings
 from app.schemas import ParsedPaper, QuotedFact, ReaderOutput
+from app.services.evidence_index import build_evidence_index
 from app.services.llm import (
     DATA_SECURITY_RULE,
     get_effective_max_chars,
@@ -37,6 +38,7 @@ READER_PROMPT = ChatPromptTemplate.from_messages([
             "- Copy a short, EXACT verbatim quote (15-160 characters) from the PDF text.\n"
             "- Set `page` to the exact 1-indexed `[Page N]` where that quote appears.\n"
             "- Never fabricate quotes or paraphrase inside the `quote` field.\n"
+            "- NEVER state dataset language, size, domain, or other facts the paper omits. If not explicitly stated, omit it.\n"
             "If a category is not mentioned in the paper, return an empty list for it."
         ),
     ),
@@ -113,57 +115,16 @@ def _chunk_paper_by_sections(paper: ParsedPaper, max_chars: int) -> list[str]:
 def run_reader(state: dict, *, llm=None) -> dict:
     paper: ParsedPaper = state["paper"]
     max_chars = get_effective_max_chars("reader")
-    chunks = _chunk_paper_by_sections(paper, max_chars) if llm is None else [format_paper_with_pages(paper, max_chars=max_chars)]
+    paper_text = format_paper_with_pages(paper, max_chars=max_chars)
 
-    chunk_results: list[tuple[ReaderOutput, dict]] = []
-    if len(chunks) > 1:
-        # Run front/back section chunks concurrently to cut Reader wall-clock time in half.
-        with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
-            futures = [
-                pool.submit(
-                    invoke_structured,
-                    prompt=READER_PROMPT,
-                    schema=ReaderOutput,
-                    variables={"title": paper.title, "paper_data": wrap_paper_data(chunk_text)},
-                    temperature=0.1,
-                    llm=llm,
-                )
-                for chunk_text in chunks
-            ]
-            chunk_results = [f.result() for f in futures]
-    else:
-        chunk_results = [
-            invoke_structured(
-                prompt=READER_PROMPT,
-                schema=ReaderOutput,
-                variables={"title": paper.title, "paper_data": wrap_paper_data(chunks[0])},
-                temperature=0.1,
-                llm=llm,
-            )
-        ]
-
-    merged: ReaderOutput | None = None
-    total_prompt = 0
-    total_completion = 0
-    max_elapsed = 0
-    last_telemetry: dict = {}
-
-    for parsed, telemetry in chunk_results:
-        total_prompt += telemetry.get("prompt_tokens", 0)
-        total_completion += telemetry.get("completion_tokens", 0)
-        max_elapsed = max(max_elapsed, telemetry.get("elapsed_ms", 0))
-        last_telemetry = telemetry
-        merged = parsed if merged is None else _merge_reader_outputs(merged, parsed)
-
-    assert merged is not None
-    parsed = merged
-    telemetry = {
-        **last_telemetry,
-        "elapsed_ms": max_elapsed,
-        "prompt_tokens": total_prompt,
-        "completion_tokens": total_completion,
-        "total_tokens": total_prompt + total_completion,
-    }
+    # Always ONE LLM call for Reader to stay strictly within the 10-call / 30k-token budget.
+    parsed, telemetry = invoke_structured(
+        prompt=READER_PROMPT,
+        schema=ReaderOutput,
+        variables={"title": paper.title, "paper_data": wrap_paper_data(paper_text)},
+        temperature=0.1,
+        llm=llm,
+    )
 
     # Code-verify every extracted quote so downstream agents only see grounded facts
     total_verified = 0
@@ -181,6 +142,8 @@ def run_reader(state: dict, *, llm=None) -> dict:
         parsed.title = paper.title
 
     logger = get_logger(state.get("run_id", ""))
+    evidence_index = build_evidence_index(paper, parsed)
+
     if logger:
         logger.log_agent(
             "reader",
@@ -198,7 +161,11 @@ def run_reader(state: dict, *, llm=None) -> dict:
                 "future_work": len(parsed.future_work),
                 "verified_quotes": total_verified,
                 "unverified_quotes_dropped": total_dropped,
+                "tables_extracted": evidence_index.table_count,
+                "unparsed_tables": evidence_index.unparsed_table_count,
+                "numeric_checks": len(evidence_index.numeric_checks),
+                "dataset_language": evidence_index.dataset_language,
             },
         )
 
-    return {"reader_output": parsed}
+    return {"reader_output": parsed, "evidence_index": evidence_index}

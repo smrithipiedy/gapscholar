@@ -250,6 +250,17 @@ def run_ranker(state: dict, *, llm=None) -> dict:
                 classification=item.classification,
                 partially_addresses=item.partially_addresses,
                 contradictory_evidence=item.contradictory_evidence,
+                verification_status=item.gap.verification_status,
+                claims=item.gap.claims,
+                check_scope=item.check_scope,
+                overlap_evidence_sentence=item.overlap_evidence_sentence,
+                what_tested=item.gap.what_tested or item.partially_addresses,
+                what_tested_page=item.gap.what_tested_page,
+                what_not_tested=item.gap.what_not_tested or item.gap.problem,
+                inferences=item.gap.inferences,
+                data_public=item.gap.data_public,
+                code_public=item.gap.code_public,
+                manual_check_notes=item.gap.manual_check_notes,
             )
         )
 

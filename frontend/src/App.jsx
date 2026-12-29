@@ -31,6 +31,7 @@ export default function App() {
   const [file, setFile] = useState(null);
   const [url, setUrl] = useState("");
   const [cutoffDate, setCutoffDate] = useState("");
+  const [runMode, setRunMode] = useState("verified");
   const [liveModel, setLiveModel] = useState({ state: "ready", model: "", provider: "" });
 
   const [running, setRunning] = useState(false);
@@ -88,6 +89,7 @@ export default function App() {
     if (file) fd.append("file", file);
     if (url.trim()) fd.append("url", url.trim());
     if (cutoffDate) fd.append("cutoff_date", cutoffDate);
+    fd.append("run_mode", runMode);
     return fd;
   }
 
@@ -412,6 +414,17 @@ export default function App() {
                 value={cutoffDate}
                 onChange={(e) => setCutoffDate(e.target.value)}
               />
+              <label htmlFor="run-mode" style={{ marginLeft: 10 }}><strong>Verification:</strong></label>
+              <select
+                id="run-mode"
+                className="url-input"
+                style={{ width: "auto", padding: "5px 8px", fontSize: "0.84rem" }}
+                value={runMode}
+                onChange={(e) => setRunMode(e.target.value)}
+              >
+                <option value="verified">Verified mode</option>
+                <option value="quick">Quick (unverified candidates)</option>
+              </select>
             </div>
 
             <div className="btn-group">
@@ -591,8 +604,25 @@ export default function App() {
                           </span>
                         )}
                         <span className="badge">{gap.lens_name}</span>
+                        <span
+                          className={`badge ${
+                            gap.verification_status === "verified_in_paper"
+                              ? "ok"
+                              : gap.verification_status === "rejected"
+                              ? "bad"
+                              : "warn"
+                          }`}
+                        >
+                          Paper:{" "}
+                          {gap.verification_status === "verified_in_paper"
+                            ? "Verified in paper"
+                            : gap.verification_status === "rejected"
+                            ? "Rejected"
+                            : "Needs human check"}
+                        </span>
                         <span className={`badge ${noveltyBadgeClass(gap.novelty_status)}`}>
                           Novelty: {gap.novelty_status}
+                          {gap.check_scope === "abstract_only" ? " (abstract-only)" : ""}
                         </span>
                         <span className={`badge ${confidenceBadgeClass(gap.confidence)}`}>
                           Confidence: {gap.confidence}

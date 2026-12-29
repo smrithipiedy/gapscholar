@@ -38,6 +38,14 @@ _PROVIDER_COOLDOWN_UNTIL: dict[str, float] = {}
 _DEFAULT_COOLDOWN_SECONDS = 45.0
 
 
+class RateLimitWaitExceeded(RuntimeError):
+    """Raised when waiting on a provider's RPM/TPM limiter would exceed max_rate_limit_wait_seconds."""
+
+
+class BudgetExceededError(RuntimeError):
+    """Raised when a run exceeds its LLM call budget, token budget, or 60s overall deadline."""
+
+
 # One shared sliding-window RPM + TPM limiter per LLM provider.
 class _LLMProviderLimiter:
     def __init__(self, provider: str) -> None:
@@ -54,7 +62,12 @@ class _LLMProviderLimiter:
         return max(1, s.groq_rpm), max(1000, s.groq_tpm)
 
     def _reserve(self, est_tokens: int) -> float:
-        """Compute wait seconds needed to stay inside both RPM and TPM 60s sliding windows."""
+        """Compute wait seconds needed to stay inside both RPM and TPM 60s sliding windows.
+
+        NEVER sleeps over `max_rate_limit_wait_seconds` (default 5s): raises
+        RateLimitWaitExceeded so caller switches provider immediately.
+        """
+        s = get_settings()
         rpm, tpm = self._limits()
         now = time.monotonic()
         cutoff = now - 60.0
@@ -73,7 +86,11 @@ class _LLMProviderLimiter:
                     wait_s = max(wait_s, (ts + 60.0) - now + 0.05)
                     break
 
-        # Cap single sleep to avoid hanging if caller retries on another provider
+        if wait_s > s.max_rate_limit_wait_seconds:
+            raise RateLimitWaitExceeded(
+                f"Provider '{self._provider}' rate-limit wait ({wait_s:.1f}s) exceeds {s.max_rate_limit_wait_seconds:.0f}s cap."
+            )
+
         self._events.append((now + wait_s, est_tokens))
         return wait_s
 
@@ -308,8 +325,10 @@ def _candidate_providers() -> list[str]:
     return healthy + cooling
 
 
-def _build_chat_model(provider: str, temperature: float = 0.2, max_retries: int = 2):
+def _build_chat_model(provider: str, temperature: float = 0.2, max_retries: int = 2, timeout_override: Optional[float] = None):
     settings = get_settings()
+    req_timeout = timeout_override if timeout_override is not None else settings.llm_timeout_seconds
+    req_timeout = max(3.0, min(req_timeout, settings.llm_timeout_seconds))
     if provider == "openrouter":
         from langchain_openai import ChatOpenAI
 
@@ -323,7 +342,7 @@ def _build_chat_model(provider: str, temperature: float = 0.2, max_retries: int 
             temperature=temperature,
             max_tokens=settings.llm_max_output_tokens,
             max_retries=max_retries,
-            timeout=45.0,
+            timeout=req_timeout,
             default_headers={
                 "HTTP-Referer": "https://github.com/gapscholar",
                 "X-Title": "GapScholar",
@@ -342,7 +361,7 @@ def _build_chat_model(provider: str, temperature: float = 0.2, max_retries: int 
             temperature=temperature,
             max_output_tokens=settings.llm_max_output_tokens,
             max_retries=max_retries,
-            timeout=45.0,
+            timeout=req_timeout,
         )
 
     from langchain_groq import ChatGroq
@@ -356,30 +375,41 @@ def _build_chat_model(provider: str, temperature: float = 0.2, max_retries: int 
         temperature=temperature,
         max_tokens=settings.llm_max_output_tokens,
         max_retries=max_retries,
-        timeout=20.0,
+        timeout=req_timeout,
     )
 
 
-def get_effective_max_chars(role: str = "agent") -> int:
-    """Return a char budget tuned to the provider that will actually run next.
+def _check_run_budget(lg: Any) -> float:
+    """Enforce max 10 LLM calls, 30k tokens, and 60s overall deadline per run."""
+    s = get_settings()
+    if lg is None:
+        return s.llm_timeout_seconds
+    rem = lg.remaining_deadline_seconds
+    if rem < 1.5:
+        raise BudgetExceededError(f"Overall {s.overall_deadline_seconds:.0f}s deadline reached.")
+    if lg.llm_call_count >= s.max_llm_calls_per_run:
+        raise BudgetExceededError(f"LLM call budget reached ({lg.llm_call_count}/{s.max_llm_calls_per_run}).")
+    if lg.total_call_tokens >= s.max_tokens_per_run:
+        raise BudgetExceededError(f"Token budget reached ({lg.total_call_tokens}/{s.max_tokens_per_run}).")
+    return min(s.llm_timeout_seconds, rem)
 
-    When Groq is in cooldown and Gemini/OpenRouter is active, automatically unlock
-    the larger context window so agents can inspect tables, ablations, and limitations.
-    """
+
+def get_effective_max_chars(role: str = "agent") -> int:
+    """Return compact char budgets tuned to stay under 30k total tokens and <60s per run."""
     candidates = _candidate_providers()
     provider = candidates[0] if candidates else get_settings().active_provider
     if provider in ("gemini", "openrouter"):
         if role == "defender":
-            return 26000
+            return 6000
         if role == "reader":
-            return 24000
-        return 18000
+            return 16000
+        return 5500
     # Groq free tier (8,000 TPM): stay compact and rely on Defender's full-paper snippet scan.
     if role == "defender":
-        return 9500
+        return 5500
     if role == "reader":
-        return 10500
-    return 6500
+        return 9000
+    return 4500
 
 
 def get_chat_model(temperature: float = 0.2):
@@ -544,11 +574,13 @@ def invoke_structured(
         lg = get_active_logger()
         call_start_off = int((t_call0 - lg.t0) * 1000) if lg else 0
         # Recalculate prompt budget for THIS specific provider (including fallbacks!).
+        lg_timeout = _check_run_budget(lg)
         fit_vars, est_total_tokens = _fit_variables_to_provider(prompt, variables, provider)
         limiter = _PROVIDER_LIMITERS.get(provider)
-        waited_ms = limiter.wait_sync(est_total_tokens) if limiter else 0
+        waited_ms = 0
         try:
-            model = _build_chat_model(provider, temperature=temperature, max_retries=retries)
+            waited_ms = limiter.wait_sync(est_total_tokens) if limiter else 0
+            model = _build_chat_model(provider, temperature=temperature, max_retries=retries, timeout_override=lg_timeout)
             try:
                 parsed, telemetry = _invoke_once(model, prompt, schema, fit_vars, provider=provider)
             except Exception as parse_exc:
@@ -596,8 +628,8 @@ def invoke_structured(
                     rate_limit_wait_ms=waited_ms,
                     error=str(exc)[:180],
                 )
-            if has_fallback and _should_fallback(exc):
-                cooldown_s = _parse_cooldown_seconds(exc)
+            if has_fallback and (isinstance(exc, RateLimitWaitExceeded) or _should_fallback(exc)):
+                cooldown_s = 10.0 if isinstance(exc, RateLimitWaitExceeded) else _parse_cooldown_seconds(exc)
                 _set_cooldown(provider, cooldown_s)
                 next_provider = candidates[idx + 1]
                 if _is_hard_cooldown(next_provider):
@@ -653,11 +685,13 @@ async def ainvoke_structured(
         lg = get_active_logger()
         call_start_off = int((t_call0 - lg.t0) * 1000) if lg else 0
         # Recalculate prompt budget for THIS specific provider (including fallbacks!).
+        lg_timeout = _check_run_budget(lg)
         fit_vars, est_total_tokens = _fit_variables_to_provider(prompt, variables, provider)
         limiter = _PROVIDER_LIMITERS.get(provider)
-        waited_ms = await limiter.wait_async(est_total_tokens) if limiter else 0
+        waited_ms = 0
         try:
-            model = _build_chat_model(provider, temperature=temperature, max_retries=retries)
+            waited_ms = await limiter.wait_async(est_total_tokens) if limiter else 0
+            model = _build_chat_model(provider, temperature=temperature, max_retries=retries, timeout_override=lg_timeout)
             try:
                 parsed, telemetry = await _ainvoke_once(model, prompt, schema, fit_vars, provider=provider)
             except Exception as parse_exc:
@@ -704,8 +738,8 @@ async def ainvoke_structured(
                     rate_limit_wait_ms=waited_ms,
                     error=str(exc)[:180],
                 )
-            if has_fallback and _should_fallback(exc):
-                cooldown_s = _parse_cooldown_seconds(exc)
+            if has_fallback and (isinstance(exc, RateLimitWaitExceeded) or _should_fallback(exc)):
+                cooldown_s = 10.0 if isinstance(exc, RateLimitWaitExceeded) else _parse_cooldown_seconds(exc)
                 _set_cooldown(provider, cooldown_s)
                 next_provider = candidates[idx + 1]
                 if _is_hard_cooldown(next_provider):

@@ -69,14 +69,13 @@ DEFENDER_BATCH_PROMPT = ChatPromptTemplate.from_messages([
             "ANTI-FALSE-NEGATIVE RULES:\n"
             "1. NEVER reject a candidate using vague excuses like 'the paper already discusses this', "
             "'implicitly covered by the benchmark', 'related feature exists', or 'uses the standard harness'.\n"
-            "2. Mentioning a concept ≠ experimentally testing it. Always search the ENTIRE paper — "
-            "especially experiments, ablations, and tables — before claiming something wasn't tested. "
-            "Evaluating on a sample of environments/datasets ≠ testing unseen out-of-distribution settings. "
-            "Having a general ablation ≠ answering a narrower stratified or metric-specific question.\n"
-            "3. Distinguish missing evaluation from missing functionality (`contradiction_type='untested_not_missing'`).\n"
-            "4. Distinguish cross-LLM, cross-benchmark, and cross-domain generalization.\n"
-            "5. If `revision_count >= 1`, do NOT return `'revise'` — choose `'survives'` or `'rejected'`.\n"
-            "6. If you cite `defense_quote`, copy it verbatim and set the exact 1-indexed `defense_page`."
+            "2. Reject (`already_addressed`/`addressed`) ONLY if the paper's experiment explicitly tests THAT exact gap "
+            "under comparable conditions; otherwise classify as `partially_addressed` and narrow it.\n"
+            "3. NEVER state dataset language, size, or other facts the paper omits.\n"
+            "4. Distinguish missing evaluation from missing functionality (`contradiction_type='untested_not_missing'`).\n"
+            "5. Distinguish cross-LLM, cross-benchmark, and cross-domain generalization.\n"
+            "6. If `revision_count >= 1`, do NOT return `'revise'` — choose `'survives'` or `'rejected'`.\n"
+            "7. If you cite `defense_quote`, copy it verbatim and set the exact 1-indexed `defense_page`."
         ),
     ),
     (
@@ -293,19 +292,31 @@ def run_defender(state: dict, *, llm=None) -> dict:
         for g in gaps_to_review
     ]
 
-    facts_wrapped = wrap_paper_data(_build_facts_digest(reader))
-    paper_wrapped = wrap_paper_data(paper_text)
+    # Build compact passage-only context from each gap's retrieved hits across ALL pages (tables, ablations, limitations).
+    passage_blocks: list[str] = []
+    seen_passages: set[tuple[int, str]] = set()
+    for gp in gaps_payload:
+        for h in (gp.get("full_paper_hits") or [])[:4]:
+            key = (h["page"], h["snippet"][:80])
+            if key not in seen_passages:
+                seen_passages.add(key)
+                passage_blocks.append(f"[Page {h['page']}]\n{h['snippet']}")
+    retrieved_text = "\n\n".join(passage_blocks)[:get_effective_max_chars("defender")] or "(Use verified facts digest and cited quotes.)"
 
-    if llm is None:
-        conc = get_settings().concurrency_limit
-        reviews, telemetry = asyncio.run(
-            _defend_gaps_concurrently(gaps_payload, facts_wrapped, paper_wrapped, conc, run_id=state.get("run_id", ""))
-        )
-        review_map = {r.gap_id: r for r in reviews}
-        defender_failed_ids = {
-            r.gap_id for r in reviews if "Defender check failed" in (r.challenge or "")
-        }
-    else:
+    facts_wrapped = wrap_paper_data(_build_facts_digest(reader))
+    paper_wrapped = wrap_paper_data(retrieved_text)
+    run_id = state.get("run_id", "")
+
+    # Always ONE batched call with retrieved passages per gap (no per-gap fan-out!).
+    if run_id:
+        emit_run_event(run_id, "agent_progress", {
+            "agent": "defender",
+            "gap_id": "batch",
+            "status": "running",
+            "completed": 0,
+            "total": len(gaps_to_review),
+        })
+    try:
         parsed, telemetry = invoke_structured(
             prompt=DEFENDER_BATCH_PROMPT,
             schema=DefenderBatchOutput,
@@ -319,6 +330,35 @@ def run_defender(state: dict, *, llm=None) -> dict:
         )
         review_map = {r.gap_id: r for r in parsed.reviews}
         defender_failed_ids = set()
+        if run_id:
+            emit_run_event(run_id, "agent_progress", {
+                "agent": "defender",
+                "gap_id": "batch",
+                "status": "done",
+                "completed": len(gaps_to_review),
+                "total": len(gaps_to_review),
+            })
+    except Exception as exc:
+        review_map = {
+            g.gap_id: DefenderBatchItem(
+                gap_id=g.gap_id,
+                verdict="survives",
+                classification="not_evaluated",
+                challenge=f"Defender batched check skipped ({str(exc)[:140]}); marked not_checked / low confidence.",
+            )
+            for g in gaps_to_review
+        }
+        telemetry = {"started_at": "", "elapsed_ms": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "gap_errors": [str(exc)[:180]]}
+        defender_failed_ids = {g.gap_id for g in gaps_to_review}
+        if run_id:
+            emit_run_event(run_id, "agent_progress", {
+                "agent": "defender",
+                "gap_id": "batch",
+                "status": "failed",
+                "completed": len(gaps_to_review),
+                "total": len(gaps_to_review),
+                "error": str(exc)[:140],
+            })
 
     survived: list[DefendedGap] = []
     to_revise: list[CandidateGap] = []
@@ -431,7 +471,7 @@ def run_defender(state: dict, *, llm=None) -> dict:
     if logger:
         logger.log_agent(
             "defender",
-            step="concurrent",
+            step="batched",
             **telemetry,
             input_data={"gap_ids": [g.gap_id for g in gaps_to_review]},
             output_data={

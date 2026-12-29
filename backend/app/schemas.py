@@ -7,7 +7,20 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
 # Novelty labels: STRICTLY forbids "proven novel" anywhere in the system.
-NoveltyStatus = Literal["no match found", "partial overlap", "direct overlap", "likely solved", "not checked"]
+NoveltyStatus = Literal[
+    "no match found",
+    "partial overlap",
+    "direct overlap",
+    "likely solved",
+    "not checked",
+    "already solved",
+    "partly covered",
+    "none found in searched sources",
+]
+ClaimType = Literal["paper_fact", "absence", "inference"]
+SupportVerdict = Literal["yes", "partly", "no", "not_checked"]
+VerificationStatus = Literal["verified_in_paper", "needs_human_check", "rejected"]
+RunMode = Literal["quick", "verified"]
 RetrievalCoverage = Literal["none", "limited", "adequate"]
 GapOrigin = Literal["author_acknowledged", "discovered"]
 CapabilityType = Literal["missing", "untested", "methodological", "evaluation"]
@@ -67,6 +80,78 @@ class PaperIngestionInfo(BaseModel):
     steps_taken: list[str] = Field(default_factory=list)
 
 
+class ExtractedTable(BaseModel):
+    page: int = Field(..., ge=1)
+    table_index: int = Field(default=0, ge=0)
+    caption: str = ""
+    headers: list[str] = Field(default_factory=list)
+    rows: list[list[str]] = Field(default_factory=list)
+    parse_failed: bool = False
+    parse_note: str = ""
+
+
+class ExperimentLedgerRow(BaseModel):
+    experiment_id: str
+    question_tested: str
+    datasets: list[str] = Field(default_factory=list)
+    baselines: list[str] = Field(default_factory=list)
+    metrics: list[str] = Field(default_factory=list)
+    result: str = "not stated"
+    page: int = Field(default=1, ge=1)
+    evidence_ref: str = ""
+
+
+class AuthorClaim(BaseModel):
+    claim_id: str
+    text: str
+    section: Literal["abstract", "introduction", "conclusion", "other"] = "other"
+    page: int = Field(default=1, ge=1)
+    quote: str = ""
+    linked_experiment_ids: list[str] = Field(default_factory=list)
+
+
+class NumericBaselineCheck(BaseModel):
+    dataset: str
+    page: int = Field(default=1, ge=1)
+    metric: str = "accuracy"
+    reported_value: Optional[float] = None
+    majority_class_value: Optional[float] = None
+    beats_reported: Optional[bool] = None
+    assumption: str = ""
+    note: str = ""
+
+
+class EvidenceIndex(BaseModel):
+    """Structured pre-critic index of pages, sections, tables, captions, appendix, ledger, and claims."""
+    table_count: int = 0
+    unparsed_table_count: int = 0
+    tables: list[ExtractedTable] = Field(default_factory=list)
+    figure_captions: list[dict] = Field(default_factory=list)
+    appendix_pages: list[int] = Field(default_factory=list)
+    experiments: list[ExperimentLedgerRow] = Field(default_factory=list)
+    claims: list[AuthorClaim] = Field(default_factory=list)
+    numeric_checks: list[NumericBaselineCheck] = Field(default_factory=list)
+    dataset_language: str = "not stated"
+    data_public: str = "not stated"
+    code_public: str = "not stated"
+
+
+class TypedClaim(BaseModel):
+    """Single atomic claim extracted from a candidate gap."""
+    claim_id: str
+    claim_type: ClaimType
+    text: str
+    evidence_page: Optional[int] = None
+    evidence_quote: str = ""
+    existence_ok: Optional[bool] = None
+    support_verdict: SupportVerdict = "not_checked"
+    support_note: str = ""
+    verifier_model: str = ""
+    closest_experiment: str = ""
+    not_covered: str = ""
+    numeric_check_note: str = ""
+
+
 class ParsedPaper(BaseModel):
     title: str = ""
     authors: list[str] = Field(default_factory=list)
@@ -74,6 +159,9 @@ class ParsedPaper(BaseModel):
     source: str = ""  # filename or normalized URL
     pages: list[PaperPage] = Field(default_factory=list)
     sections: list[PaperSection] = Field(default_factory=list)
+    tables: list[ExtractedTable] = Field(default_factory=list)
+    figure_captions: list[dict] = Field(default_factory=list)
+    appendix_pages: list[int] = Field(default_factory=list)
     full_text_preview: str = ""
     ingestion: Optional[PaperIngestionInfo] = None
 
@@ -216,6 +304,15 @@ class CandidateGap(BaseModel):
     revision_count: int = 0
     defender_feedback: str = ""
     revision_history: list[str] = Field(default_factory=list)
+    claims: list[TypedClaim] = Field(default_factory=list)
+    verification_status: VerificationStatus = "needs_human_check"
+    what_tested: str = ""
+    what_tested_page: Optional[int] = None
+    what_not_tested: str = ""
+    inferences: list[str] = Field(default_factory=list)
+    data_public: str = "not stated"
+    code_public: str = "not stated"
+    manual_check_notes: str = ""
 
 
 class CriticDraftGap(BaseModel):
@@ -339,18 +436,30 @@ class DefenderBatchOutput(BaseModel):
 # ---------------------------------------------------------------------------
 
 class NoveltyLLMResult(BaseModel):
-    status: Literal["no match found", "partial overlap", "direct overlap", "likely solved"] = Field(
+    status: Literal[
+        "no match found",
+        "partial overlap",
+        "direct overlap",
+        "likely solved",
+        "already solved",
+        "partly covered",
+        "none found in searched sources",
+    ] = Field(
         ...,
         description=(
-            "Use 'no match found' when search results do not address this gap (NEVER claim 'proven novel'); "
-            "'partial overlap' when adjacent work covers part of the problem; "
-            "'direct overlap' or 'likely solved' when retrieved work directly addresses the gap."
+            "Use 'none found in searched sources' when no match was found (NEVER 'proven novel'); "
+            "'partly covered' when adjacent work covers part of the problem; "
+            "'already solved' when retrieved work directly solves the gap."
         ),
     )
     rationale: str = Field(..., description="Brief explanation distinguishing direct overlap, partial overlap, and unrelated work.")
     closest_paper_ids: list[str] = Field(
         default_factory=list,
         description="Only paper_id strings from the retrieved candidate list that are actually relevant (not unrelated).",
+    )
+    overlap_evidence_sentence: str = Field(
+        default="",
+        description="Verbatim sentence from the closest paper's abstract proving overlap (required for 'already solved' or 'partly covered').",
     )
     unrelated_count: int = Field(
         default=0,
@@ -372,10 +481,23 @@ class NoveltyCheckedGap(BaseModel):
     classification: GapClassification = "not_evaluated"
     partially_addresses: str = ""
     contradictory_evidence: list[EvidenceItem] = Field(default_factory=list)
+    verification_status: VerificationStatus = "needs_human_check"
+    claims: list[TypedClaim] = Field(default_factory=list)
+    check_scope: str = "abstract_only"
+    overlap_evidence_sentence: str = ""
+    what_tested: str = ""
+    what_tested_page: Optional[int] = None
+    what_not_tested: str = ""
+    inferences: list[str] = Field(default_factory=list)
+    data_public: str = "not stated"
+    code_public: str = "not stated"
+    manual_check_notes: str = ""
     novelty_status: NoveltyStatus = "not checked"
     novelty_rationale: str = ""
     retrieval_coverage: RetrievalCoverage = "adequate"
     literature_verified: bool = True
+    check_scope: str = "abstract_only"
+    overlap_evidence_sentence: str = ""
     unrelated_count: int = 0
     search_queries: list[str] = Field(default_factory=list)
     closest_work: list[ExternalPaper] = Field(default_factory=list)
@@ -443,6 +565,17 @@ class FinalGapCard(BaseModel):
     classification: GapClassification = "not_evaluated"
     partially_addresses: str = ""
     contradictory_evidence: list[EvidenceItem] = Field(default_factory=list)
+    verification_status: VerificationStatus = "needs_human_check"
+    claims: list[TypedClaim] = Field(default_factory=list)
+    check_scope: str = "abstract_only"
+    overlap_evidence_sentence: str = ""
+    what_tested: str = ""
+    what_tested_page: Optional[int] = None
+    what_not_tested: str = ""
+    inferences: list[str] = Field(default_factory=list)
+    data_public: str = "not stated"
+    code_public: str = "not stated"
+    manual_check_notes: str = ""
 
 
 class RejectedGap(BaseModel):

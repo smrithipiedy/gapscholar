@@ -260,8 +260,8 @@ def search_semantic_scholar(
             "https://api.semanticscholar.org/graph/v1/paper/search",
             params=params,
             headers=headers,
-            max_retries=1,
-            timeout=10.0,
+            max_retries=0,
+            timeout=6.0,
         )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 429:
@@ -326,8 +326,8 @@ def fetch_s2_references(s2_paper_id: str, limit: int = 8) -> list[ExternalPaper]
             f"https://api.semanticscholar.org/graph/v1/paper/{quote_plus(raw_id)}/references",
             params=params,
             headers=headers,
-            max_retries=1,
-            timeout=10.0,
+            max_retries=0,
+            timeout=6.0,
         )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 429:
@@ -533,8 +533,8 @@ def search_arxiv(
     resp = _request_with_backoff(
         "https://export.arxiv.org/api/query",
         params=params,
-        max_retries=1,
-        timeout=8.0,
+        max_retries=0,
+        timeout=5.0,
     )
     root = ET.fromstring(resp.text)
     papers: list[ExternalPaper] = []

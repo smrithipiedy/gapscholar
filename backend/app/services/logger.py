@@ -42,6 +42,7 @@ class RunLogger:
         self.run_id = run_id
         self.started_at = _utc_now_iso()
         self.t0 = time.perf_counter()
+        self.deadline_ts = self.t0 + get_settings().overall_deadline_seconds
         self.metadata = _to_jsonable(metadata or {})
         self.entries: list[AgentLogEntry] = []
         self.calls: list[dict[str, Any]] = []
@@ -49,6 +50,20 @@ class RunLogger:
         self._lock = threading.Lock()
         settings = get_settings()
         self.path: Path = settings.logs_dir / f"{run_id}.json"
+
+    @property
+    def llm_call_count(self) -> int:
+        with self._lock:
+            return sum(1 for c in self.calls if c.get("kind") == "llm" and not c.get("error"))
+
+    @property
+    def total_call_tokens(self) -> int:
+        with self._lock:
+            return sum(int(c.get("total_tokens") or 0) for c in self.calls if c.get("kind") == "llm")
+
+    @property
+    def remaining_deadline_seconds(self) -> float:
+        return max(0.0, self.deadline_ts - time.perf_counter())
 
     def emit_event(self, event: str, data: dict[str, Any]) -> None:
         sink = self._event_sink

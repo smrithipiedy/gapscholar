@@ -33,12 +33,14 @@ from app.schemas import (
     CandidateGap,
     CitationScoutOutput,
     DefendedGap,
+    EvidenceIndex,
     FinalGapCard,
     NoveltyCheckedGap,
     ParsedPaper,
     ReaderOutput,
     RejectedGap,
     ReviewLens,
+    RunMode,
 )
 
 
@@ -72,9 +74,11 @@ class GapScholarState(TypedDict, total=False):
     run_id: str
     paper: ParsedPaper
     cutoff_date: Optional[str]  # Optional YYYY-MM-DD filter for external literature searches
+    run_mode: RunMode  # "verified" (default) or "quick" (unverified candidates)
 
     # Linear stage outputs (each node overwrites its own field)
     reader_output: ReaderOutput
+    evidence_index: EvidenceIndex
     lenses: list[ReviewLens]
     citation_scout: CitationScoutOutput
 
@@ -149,7 +153,7 @@ def route_after_defender(state: GapScholarState) -> list[Send] | str:
     """
     to_revise = [
         g for g in state.get("gaps_to_revise", []) if g.revision_count == 0
-    ]
+    ][:1]  # Keep total LLM calls strictly within budget (8 base + max 1 revise + 1 defender pass = 10)
     if not to_revise:
         return "novelty_checker"
 

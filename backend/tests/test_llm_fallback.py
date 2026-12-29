@@ -35,11 +35,16 @@ def test_invoke_structured_falls_back_from_groq_429_to_gemini():
         openrouter_rpm=20,
         openrouter_tpm=100000,
         llm_max_output_tokens=1800,
+        llm_timeout_seconds=14.0,
+        max_rate_limit_wait_seconds=5.0,
+        max_llm_calls_per_run=10,
+        max_tokens_per_run=30000,
+        overall_deadline_seconds=60.0,
     )
 
     calls: list[str] = []
 
-    def fake_build(provider: str, temperature: float = 0.2, max_retries: int = 2):
+    def fake_build(provider: str, temperature: float = 0.2, max_retries: int = 2, timeout_override=None):
         calls.append(provider)
         return provider
 

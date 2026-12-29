@@ -243,7 +243,11 @@ def test_agent5_defender_caps_revision_at_one():
         challenge="Still slightly broad.",
         feedback_for_critic="Narrow it further.",
     )
-    with patch.object(defender, "ainvoke_structured", new=AsyncMock(return_value=(fake_def, _fake_telemetry()))):
+    with patch.object(
+        defender,
+        "invoke_structured",
+        return_value=(DefenderBatchOutput(reviews=[fake_def]), _fake_telemetry()),
+    ):
         res = defender.run_defender({"run_id": "t5", "paper": _paper(), "candidate_gaps": [g]})
     assert res["gaps_to_revise"] == []
     assert len(res["defended_gaps"]) == 1

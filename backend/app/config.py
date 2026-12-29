@@ -49,7 +49,12 @@ class Settings(BaseSettings):
     groq_tpm: int = 8000  # Groq free on-demand: 8,000 tokens/minute
     openrouter_rpm: int = 20
     openrouter_tpm: int = 100000
-    llm_max_output_tokens: int = 1800
+    llm_max_output_tokens: int = 1500
+    llm_timeout_seconds: float = 14.0
+    max_rate_limit_wait_seconds: float = 5.0
+    max_llm_calls_per_run: int = 10
+    max_tokens_per_run: int = 30000
+    overall_deadline_seconds: float = 60.0
 
     backend_host: str = "127.0.0.1"
     backend_port: int = 8000

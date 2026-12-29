@@ -209,12 +209,7 @@ def test_diagpaper_defender_rejects_claims_contradicted_by_correlation_and_human
             ),
         ]
     )
-    def _fake_def_dispatch(*, variables, **kwargs):
-        gid = __import__("json").loads(variables["gap_json"])["gap_id"]
-        by_id = {r.gap_id: r for r in fake_def.reviews}
-        return by_id[gid], _tel()
-
-    with patch.object(defender, "ainvoke_structured", new=AsyncMock(side_effect=_fake_def_dispatch)):
+    with patch.object(defender, "invoke_structured", return_value=(fake_def, _tel())):
         res = defender.run_defender({
             "run_id": "diag-def",
             "paper": paper,
@@ -425,13 +420,8 @@ def test_diagpaper_prioritizer_correlation_vs_ranking_stability_and_rebuttal_cla
             ),
         ]
     )
-    def _fake_def_cls(*, variables, **kwargs):
-        gid = __import__("json").loads(variables["gap_json"])["gap_id"]
-        by_id = {r.gap_id: r for r in fake_def.reviews}
-        return by_id[gid], _tel()
-
     # With revision_count=0, PARTIALLY_EVALUATED triggers ONE rewrite to narrow the gap.
-    with patch.object(defender, "ainvoke_structured", new=AsyncMock(side_effect=_fake_def_cls)):
+    with patch.object(defender, "invoke_structured", return_value=(fake_def, _tel())):
         res = defender.run_defender({
             "run_id": "diag-cls",
             "paper": paper,
@@ -446,7 +436,7 @@ def test_diagpaper_prioritizer_correlation_vs_ranking_stability_and_rebuttal_cla
     # After 1 revision (revision_count=1), narrowed PARTIALLY_EVALUATED gaps survive cleanly.
     g_rank_stab_r1 = g_rank_stab.model_copy(update={"revision_count": 1})
     g_rebuttal_cat_r1 = g_rebuttal_cat.model_copy(update={"revision_count": 1})
-    with patch.object(defender, "ainvoke_structured", new=AsyncMock(side_effect=_fake_def_cls)):
+    with patch.object(defender, "invoke_structured", return_value=(fake_def, _tel())):
         res_r1 = defender.run_defender({
             "run_id": "diag-cls-r1",
             "paper": paper,

@@ -146,6 +146,7 @@ def health():
 async def analyze_paper(
     file: Optional[UploadFile] = File(default=None),
     url: Optional[str] = Form(default=None),
+    run_mode: Literal["verified", "quick"] = Form(default="verified"),
     cutoff_date: Optional[str] = Form(default=None),
 ):
     """Stream live SSE updates as each LangGraph node executes, then emit final result."""
@@ -213,6 +214,7 @@ async def analyze_paper(
                     "run_id": run_id,
                     "paper": paper,
                     "cutoff_date": (cutoff_date or "").strip() or None,
+                    "run_mode": run_mode,
                 }
 
                 for chunk in compiled.stream(initial_state, config=run_config, stream_mode="updates"):
@@ -418,6 +420,7 @@ def _execute_background_run(
     paper: ParsedPaper,
     mode: str,
     cutoff_date: Optional[str],
+    run_mode: str = "verified",
 ) -> None:
     s = get_settings()
 
@@ -474,7 +477,7 @@ def _execute_background_run(
         compiled = build_live_graph(use_checkpointer=True, node_wrapper=wrapper)
         cb_handler = GapScholarCallbackHandler(run_id=run_id)
         cfg = {"configurable": {"thread_id": run_id}, "callbacks": [cb_handler]}
-        init_state = {"run_id": run_id, "paper": paper, "cutoff_date": cutoff_date}
+        init_state = {"run_id": run_id, "paper": paper, "cutoff_date": cutoff_date, "run_mode": run_mode}
 
         for chunk in compiled.stream(init_state, config=cfg, stream_mode="updates"):
             for node_name, update in chunk.items():
@@ -535,6 +538,7 @@ async def create_run(
     file: Optional[UploadFile] = File(default=None),
     url: Optional[str] = Form(default=None),
     mode: Literal["full", "baseline"] = Form(default="full"),
+    run_mode: Literal["verified", "quick"] = Form(default="verified"),
     cutoff_date: Optional[str] = Form(default=None),
 ):
     """Start a background GapScholar run (full pipeline or baseline) with refresh recovery."""
@@ -559,7 +563,7 @@ async def create_run(
 
     thread = threading.Thread(
         target=_execute_background_run,
-        args=(run_id, paper, mode, clean_cutoff),
+        args=(run_id, paper, mode, clean_cutoff, run_mode),
         daemon=True,
     )
     thread.start()

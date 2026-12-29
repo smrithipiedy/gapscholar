@@ -255,7 +255,12 @@ def test_defender_allows_zero_gaps_without_recovery():
         contradiction_type="none",
         partially_addresses="Table 1 ablation",
     )
-    with patch.object(defender, "ainvoke_structured", new=AsyncMock(return_value=(fake_item, _tel()))):
+    from app.schemas import DefenderBatchOutput
+    with patch.object(
+        defender,
+        "invoke_structured",
+        return_value=(DefenderBatchOutput(reviews=[fake_item]), _tel()),
+    ):
         res = defender.run_defender({
             "run_id": "rq-zero",
             "paper": _paper(),

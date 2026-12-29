@@ -22,7 +22,7 @@ import pymupdf as fitz  # PyMuPDF
 import httpx
 
 from app.config import get_settings
-from app.schemas import PaperPage, PaperSection, ParsedPaper
+from app.schemas import ExtractedTable, PaperPage, PaperSection, ParsedPaper
 
 
 class PDFValidationError(ValueError):
@@ -244,6 +244,88 @@ def detect_sections(pages: list[PaperPage]) -> list[PaperSection]:
     return sections
 
 
+def _extract_tables_and_captions(doc, max_pages: int) -> tuple[list[ExtractedTable], list[dict], list[int]]:
+    """Extract tables via PyMuPDF `find_tables()`, figure captions, and appendix pages."""
+    tables: list[ExtractedTable] = []
+    captions: list[dict] = []
+    appendix_pages: list[int] = []
+    cap_re = re.compile(r"^\s*((?:Figure|Fig\.|Table)\s+\d+[A-Za-z]?)\s*[:.\-]\s*(.+)", re.I)
+    app_re = re.compile(r"^\s*(?:appendix|supplementary\s+material)\b", re.I)
+
+    for idx in range(max_pages):
+        page_num = idx + 1
+        page = doc.load_page(idx)
+        raw_text = page.get_text("text") or ""
+
+        # Appendix page detection
+        first_lines = "\n".join(raw_text.splitlines()[:8])
+        if app_re.search(first_lines):
+            appendix_pages.append(page_num)
+
+        # Figure & table captions
+        for line in raw_text.splitlines():
+            m = cap_re.match(line.strip())
+            if m:
+                captions.append({
+                    "page": page_num,
+                    "label": m.group(1).strip(),
+                    "text": f"{m.group(1).strip()}: {m.group(2).strip()[:280]}",
+                })
+
+        # Structured table extraction (flagged if PyMuPDF cannot parse a table)
+        if hasattr(page, "find_tables"):
+            try:
+                found = page.find_tables()
+                raw_tables = getattr(found, "tables", None) or []
+                for t_idx, tbl in enumerate(raw_tables):
+                    try:
+                        grid = tbl.extract() or []
+                        cleaned_rows = [
+                            [str(cell or "").replace("\n", " ").strip() for cell in row]
+                            for row in grid
+                            if any(str(cell or "").strip() for cell in row)
+                        ]
+                        if len(cleaned_rows) >= 2:
+                            tables.append(
+                                ExtractedTable(
+                                    page=page_num,
+                                    table_index=t_idx,
+                                    headers=cleaned_rows[0],
+                                    rows=cleaned_rows[1:],
+                                    parse_failed=False,
+                                )
+                            )
+                        else:
+                            tables.append(
+                                ExtractedTable(
+                                    page=page_num,
+                                    table_index=t_idx,
+                                    parse_failed=True,
+                                    parse_note="Extracted table had fewer than 2 non-empty rows.",
+                                )
+                            )
+                    except Exception as tex:
+                        tables.append(
+                            ExtractedTable(
+                                page=page_num,
+                                table_index=t_idx,
+                                parse_failed=True,
+                                parse_note=f"Table extraction failed: {str(tex)[:120]}",
+                            )
+                        )
+            except Exception as exc:
+                if re.search(r"\btable\s+\d+\b", raw_text, re.I):
+                    tables.append(
+                        ExtractedTable(
+                            page=page_num,
+                            table_index=0,
+                            parse_failed=True,
+                            parse_note=f"find_tables() failed on page with Table reference: {str(exc)[:120]}",
+                        )
+                    )
+    return tables, captions, appendix_pages
+
+
 def parse_pdf_bytes(pdf_bytes: bytes, source: str = "uploaded.pdf") -> ParsedPaper:
     """Verify and parse PDF bytes into page-indexed text using PyMuPDF."""
     settings = get_settings()
@@ -289,6 +371,7 @@ def parse_pdf_bytes(pdf_bytes: bytes, source: str = "uploaded.pdf") -> ParsedPap
                 "PDF appears to contain no extractable text (it may be a scanned image PDF)."
             )
 
+        tables, captions, appendix_pages = _extract_tables_and_captions(doc, max_pages)
         sections = detect_sections(pages)
         preview = "\n\n".join(f"[Page {p.page}]\n{p.text}" for p in pages[:2])[:2000]
         return ParsedPaper(
@@ -298,6 +381,9 @@ def parse_pdf_bytes(pdf_bytes: bytes, source: str = "uploaded.pdf") -> ParsedPap
             source=source,
             pages=pages,
             sections=sections,
+            tables=tables,
+            figure_captions=captions,
+            appendix_pages=appendix_pages,
             full_text_preview=preview,
         )
     finally:

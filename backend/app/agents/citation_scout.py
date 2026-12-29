@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 from app.schemas import CitationScoutOutput, ExternalPaper, ParsedPaper, ReaderOutput, ReviewLens
@@ -251,14 +252,24 @@ def run_citation_scout(state: dict) -> dict:
     sources_used: list[str] = []
     warnings: list[str] = []
 
-    # 1. Search related papers via Semantic Scholar -> OpenAlex fallback -> arXiv
-    for q in queries:
-        found, sources, warns = search_academic_papers(
+    # 1. Search related papers IN PARALLEL across title + Planner lenses
+    def _do_search(q: str):
+        return search_academic_papers(
             q, limit_per_source=6, relation="related", include_arxiv=True, cutoff_date=cutoff_date
         )
-        raw_related.extend(found)
-        sources_used.extend(sources)
-        warnings.extend(warns)
+
+    if queries:
+        with ThreadPoolExecutor(max_workers=min(4, len(queries))) as pool:
+            futs = [pool.submit(_do_search, q) for q in queries]
+            for fut in as_completed(futs):
+                try:
+                    found, sources, warns = fut.result()
+                except Exception as exc:
+                    warnings.append(f"Search query failed ({exc}).")
+                    continue
+                raw_related.extend(found)
+                sources_used.extend(sources)
+                warnings.extend(warns)
 
     raw_related = deduplicate_papers(raw_related)
 

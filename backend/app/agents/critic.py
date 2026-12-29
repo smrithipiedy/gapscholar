@@ -32,7 +32,7 @@ from app.services.llm import (
 )
 from app.services.logger import get_logger
 from app.services.pdf_loader import format_paper_with_pages
-from app.services.verifier import verify_evidence_list
+from app.services.verifier import find_relevant_paper_snippets, quote_supports_claim, verify_evidence_list
 
 CRITIC_PROMPT = ChatPromptTemplate.from_messages([
     (
@@ -43,10 +43,12 @@ CRITIC_PROMPT = ChatPromptTemplate.from_messages([
             "Identify 1 to 2 concrete, high-impact research gaps visible through your assigned lens.\n"
             "Strict evidence & analysis rules:\n"
             "1. Every gap MUST include 1 to 2 EXACT verbatim quotes copied character-for-character from the paper.\n"
-            "2. The quote MUST directly support the actual limitation/gap — NEVER use introductory motivation\n"
-            "   statements as proof of missing experiments.\n"
-            "3. Set `page` to the exact 1-indexed `[Page N]` where the quote appears.\n"
-            "4. A Python verifier checks every quote; fabricated or wrong-page quotes will REJECT the gap.\n"
+            "2. The quote MUST directly SUPPORT the actual limitation/gap claim itself — not merely exist "
+            "on the page or state introductory motivation.\n"
+            "3. NEVER state dataset language, size, domain, or other facts the paper omits. Only assert "
+            "properties explicitly written in the paper text.\n"
+            "4. Set `page` to the exact 1-indexed `[Page N]` where the quote appears.\n"
+            "5. A Python verifier matches and checks every quote; fabricated or wrong-page quotes REJECT the gap.\n"
             "5. Treat author-acknowledged limitations/future work as CANDIDATE directions, NOT automatic gaps.\n"
             "   Set `origin='author_acknowledged'` if directly stated by authors, else `'discovered'`.\n"
             "6. Set `capability_type`: `'untested'` if simply not evaluated yet, `'missing'` if demonstrably absent,\n"
@@ -170,6 +172,28 @@ def _format_author_limitations(reader: ReaderOutput) -> str:
     return "\n".join(items) if items else "(None explicitly extracted.)"
 
 
+def _format_lens_relevant_paper(paper: ParsedPaper, lens: ReviewLens, max_chars: int) -> str:
+    """Select ONLY the sections/passages relevant to this lens (plus key intro/limitation snippets)."""
+    query_text = f"{lens.name} {lens.description} {' '.join(lens.questions)}"
+    snippets = find_relevant_paper_snippets(paper, lens.name, query_text, max_snippets=6, snippet_chars=750)
+    if not snippets:
+        return format_paper_with_pages(paper, max_chars=max_chars)
+    parts: list[str] = []
+    used = 0
+    # Always include a compact slice of page 1 for context if not already included
+    if paper.pages and not any(h["page"] == 1 for h in snippets):
+        p1 = f"[Page 1]\n{paper.pages[0].text[:1100]}"
+        parts.append(p1)
+        used += len(p1)
+    for h in sorted(snippets, key=lambda x: x["page"]):
+        block = f"[Page {h['page']}]\n{h['snippet']}"
+        if used + len(block) > max_chars:
+            break
+        parts.append(block)
+        used += len(block) + 2
+    return "\n\n".join(parts) if parts else format_paper_with_pages(paper, max_chars=max_chars)
+
+
 def run_critic(state: dict, *, llm=None) -> dict:
     paper: ParsedPaper = state["paper"]
     reader: ReaderOutput = state["reader_output"]
@@ -178,7 +202,12 @@ def run_critic(state: dict, *, llm=None) -> dict:
     revision_gap: CandidateGap | None = state.get("revision_gap")
     preferred_provider: str | None = state.get("preferred_provider")
 
-    paper_text = format_paper_with_pages(paper, max_chars=get_effective_max_chars("agent"))
+    max_c = get_effective_max_chars("agent")
+    paper_text = (
+        _format_lens_relevant_paper(paper, lens, max_chars=max_c)
+        if llm is None
+        else format_paper_with_pages(paper, max_chars=max_c)
+    )
     ext_text, valid_ids = _format_external_pool(scout)
 
     if revision_gap is not None:
@@ -244,45 +273,33 @@ def run_critic(state: dict, *, llm=None) -> dict:
         )
 
         if not all_ok:
-            # Retry ONCE to repair the exact verbatim quote before rejecting the gap.
-            repaired_ok = False
-            if llm is None:
-                try:
-                    fix_parsed, _ = invoke_structured(
-                        prompt=CRITIC_QUOTE_FIX_PROMPT,
-                        schema=CriticOutput,
-                        variables={
-                            "title": draft.title,
-                            "problem": draft.problem,
-                            "fail_reason": fail_reason,
-                            "orig_evidence": json.dumps([e.model_dump() for e in draft.evidence], ensure_ascii=False),
-                            "paper_data": wrap_paper_data(paper_text),
-                        },
-                        temperature=0.0,
-                        llm=llm,
-                    )
-                    if fix_parsed.gaps:
-                        fixed_ev, all_ok2, fail_reason2 = verify_evidence_list(paper, fix_parsed.gaps[0].evidence)
-                        if all_ok2:
-                            verified_ev = fixed_ev
-                            repaired_ok = True
-                        else:
-                            fail_reason = fail_reason2
-                except Exception:
-                    pass
-
-            if not repaired_ok:
-                rejected.append(
-                    RejectedGap(
-                        gap_id=gap_id,
-                        lens_name=lens.name,
-                        title=draft.title,
-                        stage="quote_verification",
-                        reason=f"Quote verification failed after 1 retry: {fail_reason}",
-                        evidence=verified_ev,
-                    )
+            # NO extra LLM call for quote repair — deterministic code matching already ran in verify_evidence_list.
+            rejected.append(
+                RejectedGap(
+                    gap_id=gap_id,
+                    lens_name=lens.name,
+                    title=draft.title,
+                    stage="quote_verification",
+                    reason=f"Quote verification failed (code-only match): {fail_reason}",
+                    evidence=verified_ev,
                 )
-                continue
+            )
+            continue
+
+        # Quality check #7: quote must share substantive terms with the gap/claim it purports to support.
+        claim_blob = f"{draft.title} {draft.problem}"
+        if not any(quote_supports_claim(e.quote, claim_blob) for e in verified_ev if e.verified):
+            rejected.append(
+                RejectedGap(
+                    gap_id=gap_id,
+                    lens_name=lens.name,
+                    title=draft.title,
+                    stage="quote_verification",
+                    reason="Quote exists in the paper but does not directly support the proposed claim/gap.",
+                    evidence=verified_ev,
+                )
+            )
+            continue
 
         accepted.append(
             CandidateGap(

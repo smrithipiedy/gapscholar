@@ -180,12 +180,7 @@ def test_swe_partially_addressed_triggers_reformulation_and_related_preserved():
             ),
         ]
     )
-    def _fake_swe_def(*, variables, **kwargs):
-        gid = __import__("json").loads(variables["gap_json"])["gap_id"]
-        by_id = {r.gap_id: r for r in fake_def.reviews}
-        return by_id[gid], _tel()
-
-    with patch.object(defender, "ainvoke_structured", new=AsyncMock(side_effect=_fake_swe_def)):
+    with patch.object(defender, "invoke_structured", return_value=(fake_def, _tel())):
         res = defender.run_defender({
             "run_id": "swe-1",
             "paper": paper,
@@ -223,7 +218,7 @@ def test_swe_vague_implicit_rejection_downgraded_and_zero_gap_recovery():
             )
         ]
     )
-    with patch.object(defender, "ainvoke_structured", new=AsyncMock(return_value=(fake_def.reviews[0], _tel()))):
+    with patch.object(defender, "invoke_structured", return_value=(fake_def, _tel())):
         res = defender.run_defender({
             "run_id": "swe-2",
             "paper": paper,

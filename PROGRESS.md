@@ -118,6 +118,43 @@
 - **README updated** (`README.md`) to match the actual codebase: universal URL ingestion, `Reader → Planner → Citation Scout → Critics (×3) → Defender → Novelty Checker → Ranker`, per-provider RPM/TPM limiters, `/api/runs` + SSE + refresh recovery, `78` offline tests, and honest known limitations.
 - **Post-fix verification**: `pytest backend/tests -q` → **`78 passed in 2.20s`**.
 
+### 6. Accuracy & Verification Pipeline (Steps 1–6 + `eval/`)
+- **Step 1 — Evidence Index & Table Extraction** (`backend/app/services/evidence_index.py`, `backend/app/services/pdf_loader.py`, `backend/app/schemas.py`):
+  - Added PyMuPDF `find_tables()` extraction (flagging unparseable tables), figure/table caption extraction, and appendix page detection in `parse_pdf_bytes()`.
+  - Added `EvidenceIndex` (experiment ledger, linked author claims, numeric baseline checks, `dataset_language`, `data_public`, `code_public` defaulting to `"not stated"`), built automatically in `reader.py`.
+  - Added `compute_majority_baselines()` in pure Python to recompute trivial majority-class accuracy from binary counts (fixed regex to avoid matching decimal accuracy values) with explicit stated assumptions.
+- **Steps 2–4 — Typed Claims & Independent Claim Verifier** (`backend/app/agents/claim_verifier.py`):
+  - Added `TypedClaim` (`paper_fact`, `absence`, `inference`), `SupportVerdict` (`yes`, `partly`, `no`, `not_checked`), and `VerificationStatus` (`verified_in_paper`, `needs_human_check`, `rejected`).
+  - `verify_gap_claims()` checks existence in code, calls an independent verifier **without the critic's reasoning** (preferring a different provider/model), searches the full paper with multiple phrasings + experiment ledger for absence claims, attaches recomputed numeric checks, and marks failures `not_checked` (never passing).
+- **Steps 5–6 — Abstract-only Prior Work & Pure-Code Decision** (`backend/app/agents/novelty_checker.py`, `backend/app/agents/ranker.py`, `backend/app/services/verifier.py`):
+  - Supports `"already solved"`, `"partly covered"`, `"none found in searched sources"`, and `"not checked"` labels; verifies `overlap_evidence_sentence` against the closest paper's abstract; always sets `check_scope="abstract_only"`.
+  - Added `decide_gap_status()` (pure code — model scores never change a status) keeping `verification_status` and `novelty_status` strictly separate.
+- **`quick` vs. `verified` mode + API/UI** (`backend/app/main.py`, `frontend/src/App.jsx`):
+  - Added `run_mode` (`verified` default, `quick` unverified candidates) to `/api/runs`, `/api/analyze`, and the frontend selector.
+  - Displays separate **Paper** (`Verified in paper` / `Needs human check` / `Rejected`) and **Novelty** (`abstract-only`) badges on every gap card.
+- **Evaluation Harness (`eval/`)**:
+  - Added `eval/arxiv_2602_11607.json`, `eval/run_eval.py`, and `eval/README.md` (kept strictly out of all runtime prompts/code).
+  - Running `eval/run_eval.py` against saved `verify-2602-11607.json` reported `0` false "not tested" claims and `0` hallucinated facts; `iid_10k_majority_baseline` not yet covered in that pre-update log.
+- **Verification**:
+  - `backend/tests/test_accuracy_verification.py`: **`5 passed in 0.60s`** (total suite **`83` tests passing** offline).
+  - `npm --prefix frontend run build`: **`✓ built in 1.28s`**.
+
+### 7. Restructured 7-Node LangGraph Workflow (`graph_v2.py`)
+- Built the exact 7-stage LangGraph workflow (`backend/app/schemas_v2.py`, `backend/app/graph_v2.py`):
+  1. **Reader** (`reader.py`): whole paper including tables, captions, footnotes, and appendix.
+  2. **Auditor** (`auditor.py`): claim-to-experiment table marking `supported`, `partly_supported`, or `unsupported` + hedged statements, single-run notes, and confounded changes.
+  3. **Gap Hunter** (`gap_hunter.py`): up to 8 testable ideas with verbatim quotes & page numbers.
+  4. **Prior-Work Investigators** (`investigator.py`, parallel via LangGraph `Send`, one per idea): tool-using search → read abstracts → refine query loop (max 4 searches each). Failed or empty searches are strictly marked `not checked` (never `open in searched sources`).
+  5. **Verifier** (`v2_verifier.py`): deterministic existence check + support check (drops non-supporting quotes and `already answered` ideas with reasons).
+  6. **Feasibility Judge** (`feasibility_judge.py`): who cares, data & compute needed, smallest useful experiment, and explicit cost arithmetic.
+  7. **Advisor** (`advisor.py`): final Markdown + structured report (`Honest Verdict`, `| Idea | Status | Verdict |`, evidence/links, dropped ideas, search queries, `What I'd Do`, unverified memory notes).
+- **Zero-hardcoding rules enforced**: status validator forbids `"novel"`/`"proven"`, zero good gaps routes straight to Advisor, failed searches never appear as open.
+- **Verification**:
+  - `backend/tests/test_graph_v2.py`: **`4 passed in 1.77s`** (offline).
+  - Live tests (`run_v2_live.py`, `LLM_PROVIDER=gemini`):
+    - `v2-2602-11607`: Completed end-to-end (`141.27s`, `13,124` tokens, `3` verified Auditor rows, valid 0-gap Advisor report generated).
+    - `v2-1706-03762`: Failed cleanly at Reader because all 3 configured providers failed simultaneously (`gemini` `504 DEADLINE_EXCEEDED`, `openrouter` structured-output parse failure, `groq` daily TPD `429`).
+
 ## Known Limitations
 - Complex multi-column PDF tables extracted as plain text via PyMuPDF can occasionally split headers from numeric cells.
 - On Groq's 8,000 TPM free tier, long papers rely on chunking and automatic fallback to Gemini / OpenRouter when configured.
