@@ -38,9 +38,9 @@ from app.services.llm import (
     DATA_SECURITY_RULE,
     ainvoke_structured,
     get_effective_max_chars,
-    invoke_structured,
     wrap_paper_data,
 )
+from app.services.model_factory import invoke_for_agent
 from app.services.logger import emit_run_event, get_logger
 from app.services.pdf_loader import format_paper_with_pages
 from app.services.verifier import find_relevant_paper_snippets, verify_quote_on_page
@@ -317,7 +317,8 @@ def run_defender(state: dict, *, llm=None) -> dict:
             "total": len(gaps_to_review),
         })
     try:
-        parsed, telemetry = invoke_structured(
+        parsed, telemetry = invoke_for_agent(
+            role="auditor",
             prompt=DEFENDER_BATCH_PROMPT,
             schema=DefenderBatchOutput,
             variables={

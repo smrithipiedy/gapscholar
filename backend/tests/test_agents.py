@@ -128,7 +128,7 @@ def test_agent1_reader_drops_unverified_quotes():
             )
         ],
     )
-    with patch.object(reader, "invoke_structured", return_value=(fake_output, _fake_telemetry())):
+    with patch.object(reader, "invoke_for_agent", return_value=(fake_output, _fake_telemetry())):
         res = reader.run_reader({"run_id": "t1", "paper": _paper()})
     out: ReaderOutput = res["reader_output"]
     assert len(out.claims) == 1
@@ -146,7 +146,7 @@ def test_agent2_planner_returns_three_unique_lenses():
         ]
     )
     r_out = ReaderOutput(title="SparseAttn", summary="s")
-    with patch.object(planner, "invoke_structured", return_value=(fake_output, _fake_telemetry())):
+    with patch.object(planner, "invoke_for_agent", return_value=(fake_output, _fake_telemetry())):
         res = planner.run_planner({"run_id": "t2", "reader_output": r_out})
     lenses = res["lenses"]
     assert len(lenses) == 3
@@ -206,7 +206,7 @@ def test_agent4_critic_enforces_quote_verification_and_citation_allowlist():
     )
     with patch.object(
         critic,
-        "invoke_structured",
+        "invoke_for_agent",
         side_effect=[
             (fake_critic, _fake_telemetry()),
             (CriticOutput(gaps=[fake_critic.gaps[1]]), _fake_telemetry()),  # retry still fails
@@ -245,7 +245,7 @@ def test_agent5_defender_caps_revision_at_one():
     )
     with patch.object(
         defender,
-        "invoke_structured",
+        "invoke_for_agent",
         return_value=(DefenderBatchOutput(reviews=[fake_def]), _fake_telemetry()),
     ):
         res = defender.run_defender({"run_id": "t5", "paper": _paper(), "candidate_gaps": [g]})
@@ -278,7 +278,7 @@ def test_agent6_novelty_checker_forbids_proven_novel_and_filters_citations():
     )
     with (
         patch.object(novelty_checker, "search_academic_papers", return_value=([], ["semantic_scholar"], [])),
-        patch.object(novelty_checker, "invoke_structured", return_value=(fake_nov, _fake_telemetry())),
+        patch.object(novelty_checker, "invoke_for_agent", return_value=(fake_nov, _fake_telemetry())),
     ):
         res = novelty_checker.run_novelty_checker({
             "run_id": "t6",
@@ -328,7 +328,7 @@ def test_agent7_ranker_returns_top_5_with_overflow_rejected():
             for i in range(1, 7)
         ]
     )
-    with patch.object(ranker, "invoke_structured", return_value=(fake_rank, _fake_telemetry())):
+    with patch.object(ranker, "invoke_for_agent", return_value=(fake_rank, _fake_telemetry())):
         res = ranker.run_ranker({"run_id": "t7", "novelty_gaps": items})
     assert len(res["final_gaps"]) == 5
     assert res["final_gaps"][0].rank == 1

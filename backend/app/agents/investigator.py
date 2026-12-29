@@ -22,7 +22,8 @@ from pydantic import BaseModel, Field
 from app.schemas import ExternalPaper
 from app.schemas_v2 import GapIdea, InvestigatedPaper, InvestigationResult
 from app.services.citation_apis import deduplicate_papers, search_academic_papers
-from app.services.llm import DATA_SECURITY_RULE, invoke_structured, wrap_external_papers
+from app.services.llm import DATA_SECURITY_RULE, wrap_external_papers
+from app.services.model_factory import invoke_for_agent
 from app.services.logger import get_logger
 from app.services.verifier import normalize_for_match
 
@@ -134,7 +135,8 @@ def run_investigator(state: dict, *, llm=None) -> dict:
     for _ in range(MAX_SEARCHES_PER_IDEA):
         unique_pool = deduplicate_papers(pool)
         try:
-            step, tel = invoke_structured(
+            step, tel = invoke_for_agent(
+                role="investigator",
                 prompt=INVESTIGATOR_PROMPT,
                 schema=_InvestigatorStepLLM,
                 variables={
@@ -147,7 +149,6 @@ def run_investigator(state: dict, *, llm=None) -> dict:
                 },
                 temperature=0.1,
                 llm=llm,
-                preferred_provider=preferred_provider,
             )
             last_step = step
             total_tokens += tel.get("total_tokens", 0)

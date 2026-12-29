@@ -133,3 +133,27 @@ def test_fit_variables_trims_gemini_prompt_for_groq_8k_tpm():
     assert gem_vars["paper_data"] == big_paper
 
 
+def test_parse_structured_output_recovers_json_from_raw_content_and_tool_calls():
+    from types import SimpleNamespace
+
+    # 1. Fenced JSON inside raw.content when parsed is None
+    raw_fenced = SimpleNamespace(content='Here is the result:\n```json\n{"answer": "ok-fenced"}\n```', tool_calls=[])
+    parsed, _ = llm._parse_structured_output({"parsed": None, "raw": raw_fenced, "parsing_error": None}, _TinySchema)
+    assert parsed.answer == "ok-fenced"
+
+    # 2. tool_calls dict when parsed is None
+    raw_tc = SimpleNamespace(content="", tool_calls=[{"args": {"answer": "ok-tc"}}])
+    parsed2, _ = llm._parse_structured_output({"parsed": None, "raw": raw_tc, "parsing_error": None}, _TinySchema)
+    assert parsed2.answer == "ok-tc"
+
+    # 3. Non-JSON raw content gives an informative error (never ': None')
+    raw_bad = SimpleNamespace(content="not json at all", tool_calls=[])
+    try:
+        llm._parse_structured_output({"parsed": None, "raw": raw_bad, "parsing_error": None}, _TinySchema)
+        raise AssertionError("Expected RuntimeError")
+    except RuntimeError as exc:
+        msg = str(exc)
+        assert ": None" not in msg
+        assert "not json at all" in msg
+
+

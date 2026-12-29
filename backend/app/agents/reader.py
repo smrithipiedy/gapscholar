@@ -12,9 +12,9 @@ from app.services.evidence_index import build_evidence_index
 from app.services.llm import (
     DATA_SECURITY_RULE,
     get_effective_max_chars,
-    invoke_structured,
     wrap_paper_data,
 )
+from app.services.model_factory import invoke_for_agent
 from app.services.logger import get_logger
 from app.services.pdf_loader import format_paper_with_pages
 from app.services.verifier import verify_quote_on_page
@@ -35,11 +35,22 @@ READER_PROMPT = ChatPromptTemplate.from_messages([
             "`evidence_page`, and `evidence_ref`. Do NOT confuse mentioning a topic with experimentally investigating it.\n"
             "- `limitations` and `future_work` statements stated by the authors.\n"
             "For EVERY item in claims, method, datasets, metrics, experiments_and_ablations, limitations, and future_work:\n"
-            "- Copy a short, EXACT verbatim quote (15-160 characters) from the PDF text.\n"
-            "- Set `page` to the exact 1-indexed `[Page N]` where that quote appears.\n"
+            "- Copy a short, EXACT verbatim quote (15-120 characters) from the PDF text.\n"
+            "- Set `page` to the exact integer 1-indexed `[Page N]` number where that quote appears.\n"
+            "- Keep each list concise (at most 3-4 items per list) so JSON stays compact.\n"
             "- Never fabricate quotes or paraphrase inside the `quote` field.\n"
             "- NEVER state dataset language, size, domain, or other facts the paper omits. If not explicitly stated, omit it.\n"
-            "If a category is not mentioned in the paper, return an empty list for it."
+            "Return a single JSON object with EXACTLY these keys:\n"
+            '{{"title": "str", "summary": "2-sentence str", "research_problem": "str", '
+            '"assumptions": ["str"], "baselines": ["str"], "conclusions": "str", '
+            '"claims": [{{"text": "str", "quote": "str", "page": 1}}], '
+            '"method": [{{"text": "str", "quote": "str", "page": 1}}], '
+            '"datasets": [{{"text": "str", "quote": "str", "page": 1}}], '
+            '"metrics": [{{"text": "str", "quote": "str", "page": 1}}], '
+            '"experiments_and_ablations": [{{"text": "str", "quote": "str", "page": 1}}], '
+            '"experimental_matrix": [{{"research_question": "str", "method": "str", "variables": "str", "dataset": "str", "population": "str", "metrics": "str", "findings": "str", "not_established": "str", "evidence_page": 1, "evidence_ref": "Table N"}}], '
+            '"limitations": [{{"text": "str", "quote": "str", "page": 1}}], '
+            '"future_work": [{{"text": "str", "quote": "str", "page": 1}}]}}'
         ),
     ),
     (
@@ -118,7 +129,8 @@ def run_reader(state: dict, *, llm=None) -> dict:
     paper_text = format_paper_with_pages(paper, max_chars=max_chars)
 
     # Always ONE LLM call for Reader to stay strictly within the 10-call / 30k-token budget.
-    parsed, telemetry = invoke_structured(
+    parsed, telemetry = invoke_for_agent(
+        role="reader",
         prompt=READER_PROMPT,
         schema=ReaderOutput,
         variables={"title": paper.title, "paper_data": wrap_paper_data(paper_text)},

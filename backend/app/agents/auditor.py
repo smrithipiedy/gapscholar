@@ -6,7 +6,8 @@ from langchain_core.prompts import ChatPromptTemplate
 
 from app.schemas import ParsedPaper
 from app.schemas_v2 import AuditorOutput
-from app.services.llm import DATA_SECURITY_RULE, get_effective_max_chars, invoke_structured, wrap_paper_data
+from app.services.llm import DATA_SECURITY_RULE, get_effective_max_chars, wrap_paper_data
+from app.services.model_factory import invoke_for_agent
 from app.services.logger import get_logger
 from app.services.pdf_loader import format_paper_with_pages
 from app.services.verifier import match_quote_in_paper
@@ -64,7 +65,8 @@ def run_auditor(state: dict, *, llm=None) -> dict:
     max_chars = max(get_effective_max_chars("reader"), 14000)
     paper_text = _format_whole_paper_with_tables(paper, max_chars=max_chars)
 
-    parsed, telemetry = invoke_structured(
+    parsed, telemetry = invoke_for_agent(
+        role="auditor",
         prompt=AUDITOR_PROMPT,
         schema=AuditorOutput,
         variables={"title": paper.title, "paper_data": wrap_paper_data(paper_text)},

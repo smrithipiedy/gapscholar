@@ -155,6 +155,51 @@
     - `v2-2602-11607`: Completed end-to-end (`141.27s`, `13,124` tokens, `3` verified Auditor rows, valid 0-gap Advisor report generated).
     - `v2-1706-03762`: Failed cleanly at Reader because all 3 configured providers failed simultaneously (`gemini` `504 DEADLINE_EXCEEDED`, `openrouter` structured-output parse failure, `groq` daily TPD `429`).
 
+### 8. Dual-Model Routing, Client Caching & Concurrency Optimization
+- **Compatibility verified**: `langchain_groq 1.2.1` + `groq 1.7.0` both support `reasoning_effort` and `reasoning_format` directly on `ChatGroq`.
+- **Configurable settings added** (`backend/app/config.py`, `.env.example`):
+  - `PRIMARY_MODEL=openai/gpt-oss-120b`, `FAST_MODEL=qwen/qwen3.8-27b`
+  - `PRIMARY_REASONING_EFFORT=high`, `FAST_REASONING_EFFORT=default`
+  - `MAX_PARALLEL_INVESTIGATORS=2`, `MAX_AGENT_RETRIES=2`
+- **Centralized model factory** (`backend/app/services/model_factory.py`):
+  - Reuses cached `ChatGroq` client instances by `(model, reasoning_effort, temperature, max_tokens)`.
+  - Passes `reasoning_effort="high"` to primary roles (`auditor`, `verifier`, `advisor`) and omits it cleanly for `"default"` fast roles (`reader`, `gap_hunter`, `investigator`, `feasibility_judge`).
+  - Records `agent_role`, `model_tier`, `reasoning_effort`, and `fallback_reason` in telemetry and JSON call logs.
+  - Critical stages (`auditor`, `verifier`, `advisor`) do NOT silently downgrade to `FAST_MODEL`; they fall back to Gemini if configured or fail cleanly.
+- **Bug fixes & concurrency guard**:
+  - `backend/app/graph_v2.py`: Capped concurrent parallel `Send` Investigator workers with `threading.BoundedSemaphore(MAX_PARALLEL_INVESTIGATORS)` (default `2`).
+  - `backend/app/agents/advisor.py`: Fixed zero-gap fallback hallucination — returns a deterministic non-LLM report when `kept_ideas == []` and passes `reader_output.summary` into `ADVISOR_PROMPT`.
+  - `backend/app/services/llm.py`: Fixed fallback order to `("gemini", "groq", "openrouter")`, clamped Gemini min timeout to `10.0s`, removed duplicate OpenRouter retry when a fallback exists, and raised `overall_deadline_seconds` to `120.0s`.
+- **Verification**:
+  - Added `backend/tests/test_model_factory.py` (role routing, `reasoning_effort`, client caching, `MAX_PARALLEL_INVESTIGATORS=2`, deterministic zero-gap Advisor).
+  - Updated `backend/tests/test_graph_v2.py` to mock `invoke_for_agent`.
+  - `backend\.venv\Scripts\python.exe -m pytest backend/tests -q`: **`91 passed in 9.05s`** (offline, network calls blocked).
+
+### 9. Full Application Recovery Audit
+- **Verified locally (working):**
+  - Backend imports cleanly (`app.main`, all 9 `/api/*` routes).
+  - Frontend builds cleanly (`npm --prefix frontend run build` → `548ms`).
+  - All **`92` offline unit tests pass** (`12.56s`, network calls blocked).
+- **Root causes identified & fixed:**
+  1. `schemas.py`: Added `_coerce_page_int` / `_coerce_str` validators on `QuotedFact`, `ExperimentCoverageEntry`, `ReaderOutput`, `EvidenceItem`, and `DefenderLLMResult` to handle Groq `json_mode` variations (`"[Page 2]"`, dict lists, missing `summary`/`text`).
+  2. `reader.py`: Added explicit compact JSON key skeleton inside `READER_PROMPT` for Groq `json_mode`.
+  3. `llm.py`: `_parse_structured_output()` now recovers JSON from `raw.tool_calls` and `raw.content` (plain or fenced ````json````), clamped Gemini min timeout to `10.0s`, fixed fallback order to `("gemini", "groq", "openrouter")`, switched Groq to `method="json_mode"`, and split Groq rate limiters per model (`groq:<model>`).
+  4. `model_factory.py`: Removed double retry loop and prevented immediate Groq → Gemini → Groq bounce.
+  5. `citation_scout.py` / `novelty_checker.py`: Disabled slow `include_arxiv=True` in parallel search workers so OpenAlex/S2 respond cleanly without hanging.
+- **External API availability (verified live with 5-token probe + live Reader check):**
+  - **Groq `/models` (HTTP 200):** `openai/gpt-oss-120b`, `qwen/qwen3.8-27b`, `openai/gpt-oss-20b`, `openai/gpt-oss-safeguard-20b` all respond HTTP 200 on tiny pings; however, `openai/gpt-oss-120b` is currently hitting its org-level **`429` daily/TPM rate limit** on full `ReaderOutput` calls.
+  - **Gemini:** `gemini-helium` times out / returns empty JSON / `503`; `gemini-2.5-flash` and `gemini-2.0-flash` return HTTP `404` (deprecated for new users).
+  - **OpenRouter:** `nvidia/nemotron-3.5-lightning:free` returns empty `raw=''` after `49–162s` on `ReaderOutput`.
+- **Remaining blocker for live end-to-end runs:** All three configured primary/fallback external free-tier endpoints are simultaneously quota-limited or degraded right now; once Groq's quota resets (or a healthy Gemini model ID is set in `.env`), the full pipeline is ready to execute cleanly.
+
+### 10. Hierarchical 2-Parent → 7-Child LangGraph Orchestration
+- Added `backend/app/orchestration.py` restructuring live execution from a flat peer graph into two explicit LangGraph parent subgraphs with deterministic routing (zero extra LLM tokens for supervisor chatter):
+  - **Parent 1 (`discovery_parent`)**: `reader` (`openai/gpt-oss-120b`) → `planner` (`openai/gpt-oss-20b`) → `citation_scout` (APIs) → `critic` ×3 parallel via `Send` (`openai/gpt-oss-20b`).
+  - **Parent 2 (`verification_parent`)**: `defender` (`openai/gpt-oss-120b`, `high`, bounded 1-time revision loop) → `novelty_checker` (`openai/gpt-oss-20b`) → `ranker` (`openai/gpt-oss-120b`, `high`).
+- Emits `parent_update` SSE events (`running`/`done`) with child ownership lists and provides `export_hierarchical_mermaid()`.
+- Updated `build_live_graph()` in `backend/app/graph.py` to delegate to `build_hierarchical_graph()`.
+- Added `backend/tests/test_orchestration.py` (`2 passed in 0.70s`).
+
 ## Known Limitations
 - Complex multi-column PDF tables extracted as plain text via PyMuPDF can occasionally split headers from numeric cells.
 - On Groq's 8,000 TPM free tier, long papers rely on chunking and automatic fallback to Gemini / OpenRouter when configured.

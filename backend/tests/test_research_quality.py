@@ -82,7 +82,7 @@ def test_planner_receives_experiments_matrix_and_future_work():
         captured["digest"] = json.loads(kwargs["variables"]["paper_digest"].replace("<paper_data>", "").replace("</paper_data>", "").strip())
         return fake_out, _tel()
 
-    with patch.object(planner, "invoke_structured", side_effect=_capture):
+    with patch.object(planner, "invoke_for_agent", side_effect=_capture):
         planner.run_planner({"run_id": "rq-p", "reader_output": reader_out})
 
     d = captured["digest"]
@@ -222,7 +222,7 @@ def test_novelty_runs_2_searches_per_gap_uses_long_abstracts_and_rejects_direct_
 
     with (
         patch.object(novelty_checker, "search_academic_papers", side_effect=_fake_search),
-        patch.object(novelty_checker, "invoke_structured", side_effect=_fake_invoke),
+        patch.object(novelty_checker, "invoke_for_agent", side_effect=_fake_invoke),
     ):
         res = novelty_checker.run_novelty_checker({
             "run_id": "rq-nov",
@@ -258,7 +258,7 @@ def test_defender_allows_zero_gaps_without_recovery():
     from app.schemas import DefenderBatchOutput
     with patch.object(
         defender,
-        "invoke_structured",
+        "invoke_for_agent",
         return_value=(DefenderBatchOutput(reviews=[fake_item]), _tel()),
     ):
         res = defender.run_defender({

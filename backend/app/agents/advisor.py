@@ -14,7 +14,8 @@ from app.schemas_v2 import (
     FinalAdvisorReport,
     VerifiedIdea,
 )
-from app.services.llm import DATA_SECURITY_RULE, invoke_structured
+from app.services.llm import DATA_SECURITY_RULE
+from app.services.model_factory import invoke_for_agent
 from app.services.logger import get_logger
 
 ADVISOR_PROMPT = ChatPromptTemplate.from_messages([
@@ -140,12 +141,56 @@ def run_advisor(state: dict, *, llm=None) -> dict:
     ]
     dropped_payload = [{"title": v.idea.title, "reason": v.drop_reason} for v in dropped]
 
+    # Deterministic honest report when 0 ideas survived (prevents fallback LLM hallucination!)
+    if not kept and llm is None:
+        verdict = (
+            f"No verified research gaps survived auditing and prior-work checks on '{paper.title}'; "
+            "consider selecting a different base paper or manually reviewing the Auditor table."
+        )
+        what_id_do = (
+            "Zero good gaps survived verification — this is a valid result. "
+            "Inspect the dropped ideas and Auditor claim-to-experiment table below, or pick another base paper."
+        )
+        report = FinalAdvisorReport(
+            run_id=run_id,
+            paper_title=paper.title,
+            paper_source=paper.source,
+            num_pages=paper.num_pages,
+            base_paper_verdict=verdict,
+            kept_ideas=[],
+            dropped_ideas=dropped,
+            feasibility={},
+            auditor_rows=auditor.rows if auditor else [],
+            queries_used=all_queries,
+            what_id_do=what_id_do,
+            unverified_memory_notes=[],
+            elapsed_ms=lg.elapsed_ms if lg else 0,
+            total_tokens=lg.total_tokens if lg else 0,
+        )
+        report.markdown_report = _render_markdown(report)
+        if lg:
+            lg.log_agent(
+                "advisor",
+                step="final_report_deterministic_zero",
+                elapsed_ms=0,
+                total_tokens=0,
+                input_data={"kept": 0, "dropped": len(dropped)},
+                output_data={"verdict": verdict[:180]},
+            )
+        return {"report": report}
+
+    reader_summary = ""
+    ro = state.get("reader_output")
+    if ro is not None and getattr(ro, "summary", ""):
+        reader_summary = ro.summary
+
     try:
-        parsed, telemetry = invoke_structured(
+        parsed, telemetry = invoke_for_agent(
+            role="advisor",
             prompt=ADVISOR_PROMPT,
             schema=AdvisorReportLLM,
             variables={
-                "title": paper.title,
+                "title": f"{paper.title}\nSummary: {reader_summary}" if reader_summary else paper.title,
                 "num_pages": paper.num_pages,
                 "kept_json": json.dumps(kept_payload, indent=2),
                 "dropped_json": json.dumps(dropped_payload, indent=2),

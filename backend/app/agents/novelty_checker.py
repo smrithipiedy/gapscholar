@@ -30,7 +30,8 @@ from app.schemas import (
     RetrievalCoverage,
 )
 from app.services.citation_apis import deduplicate_papers, search_academic_papers
-from app.services.llm import DATA_SECURITY_RULE, ainvoke_structured, invoke_structured, wrap_external_papers
+from app.services.llm import DATA_SECURITY_RULE, ainvoke_structured, wrap_external_papers
+from app.services.model_factory import invoke_for_agent
 from app.services.logger import emit_run_event, get_logger
 from app.services.verifier import filter_verified_papers, sanitize_novelty_label
 
@@ -233,7 +234,7 @@ def run_novelty_checker(state: dict, *, llm=None) -> dict:
             q,
             limit_per_source=4,
             relation="novelty_match",
-            include_arxiv=True,
+            include_arxiv=False,
             cutoff_date=state.get("cutoff_date"),
         )
         return q.lower().strip(), found, warns
@@ -332,7 +333,8 @@ def run_novelty_checker(state: dict, *, llm=None) -> dict:
             "total": len(gaps_payload),
         })
     try:
-        parsed, telemetry = invoke_structured(
+        parsed, telemetry = invoke_for_agent(
+            role="investigator",
             prompt=NOVELTY_BATCH_PROMPT,
             schema=NoveltyBatchOutput,
             variables={

@@ -8,7 +8,8 @@ from langchain_core.prompts import ChatPromptTemplate
 
 from app.schemas import ParsedPaper
 from app.schemas_v2 import AuditorOutput, GapHunterOutput
-from app.services.llm import DATA_SECURITY_RULE, invoke_structured, wrap_paper_data
+from app.services.llm import DATA_SECURITY_RULE, wrap_paper_data
+from app.services.model_factory import invoke_for_agent
 from app.services.logger import get_logger
 
 GAP_HUNTER_PROMPT = ChatPromptTemplate.from_messages([
@@ -57,7 +58,8 @@ def run_gap_hunter(state: dict, *, llm=None) -> dict:
         "confounded_changes": auditor.confounded_changes[:10],
     }
 
-    parsed, telemetry = invoke_structured(
+    parsed, telemetry = invoke_for_agent(
+        role="gap_hunter",
         prompt=GAP_HUNTER_PROMPT,
         schema=GapHunterOutput,
         variables={

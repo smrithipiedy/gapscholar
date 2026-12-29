@@ -255,7 +255,7 @@ def run_citation_scout(state: dict) -> dict:
     # 1. Search related papers IN PARALLEL across title + Planner lenses
     def _do_search(q: str):
         return search_academic_papers(
-            q, limit_per_source=6, relation="related", include_arxiv=True, cutoff_date=cutoff_date
+            q, limit_per_source=5, relation="related", include_arxiv=False, cutoff_date=cutoff_date
         )
 
     if queries:

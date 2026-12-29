@@ -123,7 +123,7 @@ def test_diagpaper_reader_extracts_limitations_and_future_work():
             )
         ],
     )
-    with patch.object(reader, "invoke_structured", return_value=(fake_reader, _tel())):
+    with patch.object(reader, "invoke_for_agent", return_value=(fake_reader, _tel())):
         out = reader.run_reader({"run_id": "diag-reader", "paper": paper})["reader_output"]
 
     assert len(out.limitations) == 2
@@ -209,7 +209,7 @@ def test_diagpaper_defender_rejects_claims_contradicted_by_correlation_and_human
             ),
         ]
     )
-    with patch.object(defender, "invoke_structured", return_value=(fake_def, _tel())):
+    with patch.object(defender, "invoke_for_agent", return_value=(fake_def, _tel())):
         res = defender.run_defender({
             "run_id": "diag-def",
             "paper": paper,
@@ -337,7 +337,7 @@ def test_diagpaper_empty_retrieval_caps_novelty_and_confidence():
             )
         ]
     )
-    with patch.object(ranker, "invoke_structured", return_value=(fake_rank, _tel())):
+    with patch.object(ranker, "invoke_for_agent", return_value=(fake_rank, _tel())):
         rank_res = ranker.run_ranker({"run_id": "diag-rank", "novelty_gaps": [checked_item]})
 
     card = rank_res["final_gaps"][0]
@@ -421,7 +421,7 @@ def test_diagpaper_prioritizer_correlation_vs_ranking_stability_and_rebuttal_cla
         ]
     )
     # With revision_count=0, PARTIALLY_EVALUATED triggers ONE rewrite to narrow the gap.
-    with patch.object(defender, "invoke_structured", return_value=(fake_def, _tel())):
+    with patch.object(defender, "invoke_for_agent", return_value=(fake_def, _tel())):
         res = defender.run_defender({
             "run_id": "diag-cls",
             "paper": paper,
@@ -436,7 +436,7 @@ def test_diagpaper_prioritizer_correlation_vs_ranking_stability_and_rebuttal_cla
     # After 1 revision (revision_count=1), narrowed PARTIALLY_EVALUATED gaps survive cleanly.
     g_rank_stab_r1 = g_rank_stab.model_copy(update={"revision_count": 1})
     g_rebuttal_cat_r1 = g_rebuttal_cat.model_copy(update={"revision_count": 1})
-    with patch.object(defender, "invoke_structured", return_value=(fake_def, _tel())):
+    with patch.object(defender, "invoke_for_agent", return_value=(fake_def, _tel())):
         res_r1 = defender.run_defender({
             "run_id": "diag-cls-r1",
             "paper": paper,
@@ -556,7 +556,7 @@ def test_ranker_hard_blocks_already_addressed_unsupported_and_caps_hypothesis_co
             GapScoreLLM(gap_id="g-bias-hyp", evidence_score=4, novelty_score=4, feasibility_score=4, confidence="high", ranking_note="Speculative hypothesis"),
         ]
     )
-    with patch.object(ranker, "invoke_structured", return_value=(fake_rank, _tel())):
+    with patch.object(ranker, "invoke_for_agent", return_value=(fake_rank, _tel())):
         res = ranker.run_ranker({"run_id": "diag-block", "novelty_gaps": items})
 
     assert [c.gap_id for c in res["final_gaps"]] == ["g-bias-hyp"]

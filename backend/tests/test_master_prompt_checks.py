@@ -74,7 +74,7 @@ def test_empty_search_marks_not_checked_and_forces_low_confidence():
             )
         ]
     )
-    with patch.object(ranker, "invoke_structured", return_value=(fake_rank, {"started_at": "2026-12-28T00:00:00Z", "elapsed_ms": 5, "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})):
+    with patch.object(ranker, "invoke_for_agent", return_value=(fake_rank, {"started_at": "2026-12-28T00:00:00Z", "elapsed_ms": 5, "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})):
         card = ranker.run_ranker({"run_id": "nc-r", "novelty_gaps": nov})["final_gaps"][0]
     assert card.novelty_status == "not checked"
     assert card.confidence == "low"
@@ -200,7 +200,7 @@ def test_novelty_marks_not_checked_when_all_retrieved_papers_unrelated():
     ])
     with (
         patch.object(novelty_checker, "search_academic_papers", return_value=([irrel], ["openalex"], [])),
-        patch.object(novelty_checker, "invoke_structured", return_value=(fake_batch, {"started_at": "2026-12-28T00:00:00Z", "elapsed_ms": 5, "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})),
+        patch.object(novelty_checker, "invoke_for_agent", return_value=(fake_batch, {"started_at": "2026-12-28T00:00:00Z", "elapsed_ms": 5, "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})),
     ):
         res = novelty_checker.run_novelty_checker({"run_id": "nc-irrel", "defended_gaps": [d], "citation_scout": CitationScoutOutput()})
     assert res["novelty_gaps"][0].novelty_status == "not checked"

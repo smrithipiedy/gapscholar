@@ -16,6 +16,7 @@ Flow:
 from __future__ import annotations
 
 import operator
+import threading
 from typing import Annotated, Callable, Optional, TypedDict
 
 from langgraph.checkpoint.memory import MemorySaver
@@ -97,12 +98,22 @@ def build_v2_graph(
     from app.agents.reader import run_reader
     from app.agents.v2_verifier import run_v2_verifier
 
+    from app.config import get_settings
+
+    # Cap concurrent model-heavy Investigator loops (default: MAX_PARALLEL_INVESTIGATORS=2)
+    inv_base_fn = investigator_fn or run_investigator
+    inv_sem = threading.BoundedSemaphore(max(1, get_settings().max_parallel_investigators))
+
+    def _throttled_investigator(state: dict) -> dict:
+        with inv_sem:
+            return inv_base_fn(state)
+
     g = StateGraph(GapScholarV2State)
 
     g.add_node("reader", reader_fn or run_reader)
     g.add_node("auditor", auditor_fn or run_auditor)
     g.add_node("gap_hunter", gap_hunter_fn or run_gap_hunter)
-    g.add_node("investigator", investigator_fn or run_investigator)
+    g.add_node("investigator", _throttled_investigator)
     g.add_node("verifier", verifier_fn or run_v2_verifier)
     g.add_node("feasibility_judge", feasibility_fn or run_feasibility_judge)
     g.add_node("advisor", advisor_fn or run_advisor)

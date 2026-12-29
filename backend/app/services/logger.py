@@ -131,6 +131,7 @@ class RunLogger:
         input_data: Any = None,
         output_data: Any = None,
         error: Optional[str] = None,
+        **_extra: Any,
     ) -> AgentLogEntry:
         entry = AgentLogEntry(
             agent=agent,

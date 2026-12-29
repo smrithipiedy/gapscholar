@@ -8,7 +8,8 @@ import re
 from langchain_core.prompts import ChatPromptTemplate
 
 from app.schemas import PlannerOutput, ReaderOutput
-from app.services.llm import DATA_SECURITY_RULE, invoke_structured, wrap_paper_data
+from app.services.llm import DATA_SECURITY_RULE, wrap_paper_data
+from app.services.model_factory import invoke_for_agent
 from app.services.logger import get_logger
 
 PLANNER_PROMPT = ChatPromptTemplate.from_messages([
@@ -75,7 +76,8 @@ def run_planner(state: dict, *, llm=None) -> dict:
         "conclusions": reader.conclusions,
     }
 
-    parsed, telemetry = invoke_structured(
+    parsed, telemetry = invoke_for_agent(
+        role="gap_hunter",
         prompt=PLANNER_PROMPT,
         schema=PlannerOutput,
         variables={"paper_digest": wrap_paper_data(json.dumps(digest, indent=2))},

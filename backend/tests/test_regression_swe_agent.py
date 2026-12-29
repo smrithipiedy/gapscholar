@@ -180,7 +180,7 @@ def test_swe_partially_addressed_triggers_reformulation_and_related_preserved():
             ),
         ]
     )
-    with patch.object(defender, "invoke_structured", return_value=(fake_def, _tel())):
+    with patch.object(defender, "invoke_for_agent", return_value=(fake_def, _tel())):
         res = defender.run_defender({
             "run_id": "swe-1",
             "paper": paper,
@@ -218,7 +218,7 @@ def test_swe_vague_implicit_rejection_downgraded_and_zero_gap_recovery():
             )
         ]
     )
-    with patch.object(defender, "invoke_structured", return_value=(fake_def, _tel())):
+    with patch.object(defender, "invoke_for_agent", return_value=(fake_def, _tel())):
         res = defender.run_defender({
             "run_id": "swe-2",
             "paper": paper,
@@ -268,7 +268,7 @@ def test_swe_distinct_questions_not_merged_and_output_types_preserved():
             for g in unique
         ]
     )
-    with patch.object(ranker, "invoke_structured", return_value=(fake_rank, _tel())):
+    with patch.object(ranker, "invoke_for_agent", return_value=(fake_rank, _tel())):
         ranked = ranker.run_ranker({"run_id": "swe-rank", "novelty_gaps": checked})["final_gaps"]
 
     types = {c.gap_id: c.output_type for c in ranked}

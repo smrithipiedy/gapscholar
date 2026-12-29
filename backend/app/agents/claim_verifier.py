@@ -29,7 +29,8 @@ from app.schemas import (
     TypedClaim,
 )
 from app.services.evidence_index import decide_gap_status, split_gap_into_typed_claims
-from app.services.llm import DATA_SECURITY_RULE, get_healthy_providers, invoke_structured, wrap_paper_data
+from app.services.llm import DATA_SECURITY_RULE, get_healthy_providers, wrap_paper_data
+from app.services.model_factory import invoke_for_agent
 from app.services.logger import get_logger
 from app.services.verifier import find_relevant_paper_snippets, match_quote_in_paper
 
@@ -172,7 +173,8 @@ def verify_gap_claims(
         ]
         preferred = _pick_different_provider(critic_provider)
         try:
-            parsed, tel = invoke_structured(
+            parsed, tel = invoke_for_agent(
+                role="verifier",
                 prompt=SUPPORT_VERIFIER_PROMPT,
                 schema=_ClaimSupportBatch,
                 variables={
@@ -181,7 +183,6 @@ def verify_gap_claims(
                 },
                 temperature=0.0,
                 llm=llm,
-                preferred_provider=preferred,
             )
             verifier_model_name = f"{tel.get('provider', '')}:{tel.get('model', '')}".strip(":")
             verdict_map = {v.claim_id: v for v in parsed.verdicts}

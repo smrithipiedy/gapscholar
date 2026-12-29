@@ -26,10 +26,10 @@ from app.schemas import (
 from app.services.llm import (
     DATA_SECURITY_RULE,
     get_effective_max_chars,
-    invoke_structured,
     wrap_external_papers,
     wrap_paper_data,
 )
+from app.services.model_factory import invoke_for_agent
 from app.services.logger import get_logger
 from app.services.pdf_loader import format_paper_with_pages
 from app.services.verifier import find_relevant_paper_snippets, quote_supports_claim, verify_evidence_list
@@ -211,7 +211,8 @@ def run_critic(state: dict, *, llm=None) -> dict:
     ext_text, valid_ids = _format_external_pool(scout)
 
     if revision_gap is not None:
-        parsed, telemetry = invoke_structured(
+        parsed, telemetry = invoke_for_agent(
+            role="gap_hunter",
             prompt=CRITIC_REVISE_PROMPT,
             schema=CriticOutput,
             variables={
@@ -231,10 +232,10 @@ def run_critic(state: dict, *, llm=None) -> dict:
             },
             temperature=0.25,
             llm=llm,
-            preferred_provider=preferred_provider,
         )
     else:
-        parsed, telemetry = invoke_structured(
+        parsed, telemetry = invoke_for_agent(
+            role="gap_hunter",
             prompt=CRITIC_PROMPT,
             schema=CriticOutput,
             variables={
@@ -250,7 +251,6 @@ def run_critic(state: dict, *, llm=None) -> dict:
             },
             temperature=0.3,
             llm=llm,
-            preferred_provider=preferred_provider,
         )
 
     accepted: list[CandidateGap] = []

@@ -7,7 +7,8 @@ import json
 from langchain_core.prompts import ChatPromptTemplate
 
 from app.schemas import ConfidenceLevel, FinalGapCard, NoveltyCheckedGap, RankerLLMOutput, RejectedGap
-from app.services.llm import DATA_SECURITY_RULE, invoke_structured
+from app.services.llm import DATA_SECURITY_RULE
+from app.services.model_factory import invoke_for_agent
 from app.services.logger import get_logger
 from app.services.verifier import deduplicate_candidate_gaps
 
@@ -168,7 +169,8 @@ def run_ranker(state: dict, *, llm=None) -> dict:
         for item in checked
     ]
 
-    parsed, telemetry = invoke_structured(
+    parsed, telemetry = invoke_for_agent(
+        role="advisor",
         prompt=RANKER_PROMPT,
         schema=RankerLLMOutput,
         variables={"gaps_json": json.dumps(payload, indent=2)},

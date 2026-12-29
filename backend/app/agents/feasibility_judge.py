@@ -7,7 +7,8 @@ import json
 from langchain_core.prompts import ChatPromptTemplate
 
 from app.schemas_v2 import FeasibilityBatchOutput, VerifiedIdea
-from app.services.llm import DATA_SECURITY_RULE, invoke_structured
+from app.services.llm import DATA_SECURITY_RULE
+from app.services.model_factory import invoke_for_agent
 from app.services.logger import get_logger
 
 FEASIBILITY_PROMPT = ChatPromptTemplate.from_messages([
@@ -54,7 +55,8 @@ def run_feasibility_judge(state: dict, *, llm=None) -> dict:
     ]
 
     try:
-        parsed, telemetry = invoke_structured(
+        parsed, telemetry = invoke_for_agent(
+            role="feasibility_judge",
             prompt=FEASIBILITY_PROMPT,
             schema=FeasibilityBatchOutput,
             variables={"ideas_json": json.dumps(payload, indent=2)},

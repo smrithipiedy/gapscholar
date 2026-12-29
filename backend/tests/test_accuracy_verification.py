@@ -103,7 +103,7 @@ def test_claim_verifier_marks_not_checked_on_llm_failure() -> None:
     )
     assert len(split_gap_into_typed_claims(gap)) >= 2
 
-    with patch.object(claim_verifier, "invoke_structured", side_effect=RuntimeError("API down")):
+    with patch.object(claim_verifier, "invoke_for_agent", side_effect=RuntimeError("API down")):
         verified = claim_verifier.verify_gap_claims(paper, gap, run_mode="verified")
 
     assert verified.verification_status == "needs_human_check"

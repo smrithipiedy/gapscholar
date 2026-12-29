@@ -10,7 +10,8 @@ from pydantic import BaseModel, Field
 
 from app.schemas import ParsedPaper
 from app.schemas_v2 import GapIdea, InvestigationResult, VerifiedIdea
-from app.services.llm import DATA_SECURITY_RULE, invoke_structured
+from app.services.llm import DATA_SECURITY_RULE
+from app.services.model_factory import invoke_for_agent
 from app.services.logger import get_logger
 from app.services.verifier import match_quote_in_paper
 
@@ -87,7 +88,8 @@ def run_v2_verifier(state: dict, *, llm=None) -> dict:
     telemetry: dict = {"elapsed_ms": 0, "total_tokens": 0}
     if to_support_check:
         try:
-            parsed, telemetry = invoke_structured(
+            parsed, telemetry = invoke_for_agent(
+                role="verifier",
                 prompt=VERIFIER_PROMPT,
                 schema=_SupportCheckBatch,
                 variables={"ideas_json": json.dumps(to_support_check, indent=2)},

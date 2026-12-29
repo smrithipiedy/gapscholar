@@ -2,9 +2,37 @@
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+import re
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
+
+
+def _coerce_page_int(v: Any) -> int:
+    """Accept ints or strings like '[Page 2]', 'p.2', '2' safely."""
+    if isinstance(v, int) and v >= 1:
+        return v
+    if isinstance(v, str):
+        m = re.search(r"\d+", v)
+        if m:
+            n = int(m.group(0))
+            if n >= 1:
+                return n
+    return 1
+
+
+def _coerce_str(v: Any) -> str:
+    """Accept string, list of strings/dicts with 'quote'/'text', or dict safely."""
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, dict):
+        return str(v.get("text") or v.get("quote") or "").strip()
+    if isinstance(v, list):
+        parts = [_coerce_str(x) for x in v]
+        return " ".join(p for p in parts if p).strip()
+    return str(v)
 
 # Novelty labels: STRICTLY forbids "proven novel" anywhere in the system.
 NoveltyStatus = Literal[
@@ -171,9 +199,19 @@ class ParsedPaper(BaseModel):
 # ---------------------------------------------------------------------------
 
 class QuotedFact(BaseModel):
-    text: str = Field(..., description="Concise statement in your own words.")
+    text: str = Field(default="", description="Concise statement in your own words.")
     quote: str = Field(..., description="Exact verbatim quote copied from the cited page.")
-    page: int = Field(..., ge=1, description="1-indexed page number where the quote appears.")
+    page: int = Field(default=1, ge=1, description="1-indexed page number where the quote appears.")
+
+    @field_validator("page", mode="before")
+    @classmethod
+    def coerce_page(cls, v: Any) -> int:
+        return _coerce_page_int(v)
+
+    @field_validator("text", mode="before")
+    @classmethod
+    def coerce_text(cls, v: Any) -> str:
+        return _coerce_str(v)
 
 
 class ExperimentCoverageEntry(BaseModel):
@@ -189,13 +227,33 @@ class ExperimentCoverageEntry(BaseModel):
     evidence_page: int = Field(default=1, ge=1)
     evidence_ref: str = Field(default="", description="Exact Table/Figure/Section/passage reference.")
 
+    @field_validator("evidence_page", mode="before")
+    @classmethod
+    def coerce_evidence_page(cls, v: Any) -> int:
+        return _coerce_page_int(v)
+
 
 class ReaderOutput(BaseModel):
     title: str = Field(default="", description="Paper title as written in the PDF.")
-    summary: str = Field(..., description="2-3 sentence summary of the paper's goal and contribution.")
+    summary: str = Field(default="", description="2-3 sentence summary of the paper's goal and contribution.")
     research_problem: str = Field(default="", description="Core research problem the paper addresses.")
     assumptions: list[str] = Field(default_factory=list, description="Key methodological assumptions.")
     baselines: list[str] = Field(default_factory=list, description="Baselines or comparison methods used.")
+
+    @field_validator("summary", "research_problem", "conclusions", mode="before")
+    @classmethod
+    def coerce_text_fields(cls, v: Any) -> str:
+        return _coerce_str(v)
+
+    @field_validator("assumptions", "baselines", mode="before")
+    @classmethod
+    def coerce_str_list(cls, v: Any) -> list[str]:
+        if not v:
+            return []
+        if isinstance(v, list):
+            return [s for s in (_coerce_str(x) for x in v) if s]
+        s = _coerce_str(v)
+        return [s] if s else []
     claims: list[QuotedFact] = Field(default_factory=list, description="Main claims and findings.")
     method: list[QuotedFact] = Field(default_factory=list, description="Key methodology components.")
     datasets: list[QuotedFact] = Field(default_factory=list, description="Datasets or benchmarks used.")
@@ -274,10 +332,15 @@ class CitationScoutOutput(BaseModel):
 # ---------------------------------------------------------------------------
 
 class EvidenceItem(BaseModel):
-    page: int = Field(..., ge=1, description="1-indexed page number in the paper.")
+    page: int = Field(default=1, ge=1, description="1-indexed page number in the paper.")
     quote: str = Field(..., description="Exact verbatim quote copied from that page.")
     verified: Optional[bool] = Field(default=None, description="Set by deterministic Python code, never LLM.")
     match_note: str = Field(default="", description="Reason why verification passed or failed.")
+
+    @field_validator("page", mode="before")
+    @classmethod
+    def coerce_page(cls, v: Any) -> int:
+        return _coerce_page_int(v)
 
 
 class CandidateGap(BaseModel):
@@ -328,7 +391,7 @@ class CriticDraftGap(BaseModel):
     suggested_experiment: str = Field(..., description="Concrete follow-up experiment, dataset, or ablation.")
     compute_needed: str = Field(default="", description="Rough compute needed (e.g. 'API only' or '1x A10G').")
     difficulty: str = Field(default="", description="low, medium, or high.")
-    preliminary_feasibility: int = Field(..., ge=1, le=5, description="1=very hard, 5=straightforward.")
+    preliminary_feasibility: int = Field(default=3, ge=1, le=5, description="1=very hard, 5=straightforward.")
     related_paper_ids: list[str] = Field(
         default_factory=list,
         description="Only paper_id strings copied verbatim from the provided API paper list.",
@@ -355,8 +418,36 @@ class CriticDraftGap(BaseModel):
     )
 
 
+    @field_validator("evidence", mode="before")
+    @classmethod
+    def coerce_evidence_list(cls, v: Any) -> list:
+        if isinstance(v, dict):
+            return [v]
+        return v or []
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def coerce_title(cls, v: Any) -> str:
+        return _coerce_str(v)
+
+
 class CriticOutput(BaseModel):
     gaps: list[CriticDraftGap] = Field(default_factory=list, max_length=3)
+
+    @classmethod
+    def wrap_list(cls, items: list) -> dict:
+        wrapped = []
+        for x in items:
+            if isinstance(x, dict):
+                d = dict(x)
+                if "problem" not in d and "description" in d:
+                    d["problem"] = d["description"]
+                if "title" not in d and "problem" in d:
+                    d["title"] = str(d["problem"])[:80]
+                if isinstance(d.get("evidence"), dict):
+                    d["evidence"] = [d["evidence"]]
+                wrapped.append(d)
+        return {"gaps": wrapped[:3]}
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +472,13 @@ class DefenderLLMResult(BaseModel):
         default=None,
         description="1-indexed page number for defense_quote if provided.",
     )
+
+    @field_validator("defense_page", mode="before")
+    @classmethod
+    def coerce_defense_page(cls, v: Any) -> Optional[int]:
+        if v is None or v == "":
+            return None
+        return _coerce_page_int(v)
     feedback_for_critic: str = Field(
         default="",
         description="Actionable instructions if verdict is 'revise'.",

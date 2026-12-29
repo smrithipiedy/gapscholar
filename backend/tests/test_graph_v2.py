@@ -106,13 +106,13 @@ def test_v2_graph_runs_parallel_investigators_and_renders_report():
 
     from app.agents.v2_verifier import _SupportCheckBatch, _SupportCheckItem
     with (
-        patch.object(v2_verifier, "invoke_structured", return_value=(
+        patch.object(v2_verifier, "invoke_for_agent", return_value=(
             _SupportCheckBatch(checks=[
                 _SupportCheckItem(idea_id="idea-1", supports="yes", note="Directly matches."),
                 _SupportCheckItem(idea_id="idea-2", supports="yes", note="Directly matches."),
             ]), _tel()
         )),
-        patch.object(advisor, "invoke_structured", return_value=(
+        patch.object(advisor, "invoke_for_agent", return_value=(
             AdvisorReportLLM(base_paper_verdict="Modest leads.", what_id_do="Start with idea-1."), _tel()
         )),
     ):
@@ -145,7 +145,7 @@ def test_v2_investigator_marks_empty_or_failed_search_not_checked():
     )
     with (
         patch.object(investigator, "search_academic_papers", return_value=([], [], ["API failed"])),
-        patch.object(investigator, "invoke_structured", return_value=(step, _tel())),
+        patch.object(investigator, "invoke_for_agent", return_value=(step, _tel())),
     ):
         res = investigator.run_investigator({"run_id": "v2-empty", "idea": idea})["investigations"][0]
 
@@ -159,7 +159,7 @@ def test_v2_graph_allows_zero_ideas_straight_to_advisor():
         auditor_fn=lambda s: {"auditor_output": AuditorOutput()},
         gap_hunter_fn=lambda s: {"ideas": []},
     )
-    with patch.object(advisor, "invoke_structured", return_value=(
+    with patch.object(advisor, "invoke_for_agent", return_value=(
         AdvisorReportLLM(base_paper_verdict="No promising gaps.", what_id_do="Pick another base paper."), _tel()
     )):
         final = graph.invoke({"run_id": "v2-zero", "paper": _sample_paper()})

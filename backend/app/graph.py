@@ -282,27 +282,12 @@ def build_stub_graph(*, use_checkpointer: bool = False, node_wrapper: Optional[C
 
 
 def build_live_graph(*, use_checkpointer: bool = False, node_wrapper: Optional[Callable] = None):
-    """Convenience builder wired with all 7 real agents (Groq / Gemini / OpenRouter)."""
-    from app.agents.citation_scout import run_citation_scout
-    from app.agents.critic import run_critic
-    from app.agents.defender import run_defender
-    from app.agents.novelty_checker import run_novelty_checker
-    from app.agents.planner import run_planner
-    from app.agents.ranker import run_ranker
-    from app.agents.reader import run_reader
+    """Build the live GapScholar graph using the 2-parent -> 7-child hierarchical orchestration."""
+    from app.orchestration import build_hierarchical_graph
 
-    def _wrap(name: str, fn: Callable) -> Callable:
-        return node_wrapper(name, fn) if node_wrapper is not None else fn
-
-    return build_gapscholar_graph(
-        reader_fn=_wrap("reader", run_reader),
-        planner_fn=_wrap("planner", run_planner),
-        citation_scout_fn=_wrap("citation_scout", run_citation_scout),
-        critic_fn=_wrap("critic", run_critic),
-        defender_fn=_wrap("defender", run_defender),
-        novelty_checker_fn=_wrap("novelty_checker", run_novelty_checker),
-        ranker_fn=_wrap("ranker", run_ranker),
-        checkpointer=MemorySaver() if use_checkpointer else None,
+    return build_hierarchical_graph(
+        use_checkpointer=use_checkpointer,
+        node_wrapper=node_wrapper,
     )
 
 

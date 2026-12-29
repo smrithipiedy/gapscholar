@@ -23,7 +23,15 @@ class Settings(BaseSettings):
     llm_provider: str = "groq"
 
     groq_api_key: str = ""
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "openai/gpt-oss-120b"
+
+    # Dual-model routing (sticks to openai/gpt-oss-120b as primary model)
+    primary_model: str = "openai/gpt-oss-120b"
+    fast_model: str = "openai/gpt-oss-120b"
+    primary_reasoning_effort: str = "high"
+    fast_reasoning_effort: str = "default"
+    max_parallel_investigators: int = 2
+    max_agent_retries: int = 2
 
     # Optional Gemini configuration (larger free-tier context/TPM than Groq on-demand)
     gemini_api_key: str = ""
@@ -49,12 +57,12 @@ class Settings(BaseSettings):
     groq_tpm: int = 8000  # Groq free on-demand: 8,000 tokens/minute
     openrouter_rpm: int = 20
     openrouter_tpm: int = 100000
-    llm_max_output_tokens: int = 1500
-    llm_timeout_seconds: float = 14.0
-    max_rate_limit_wait_seconds: float = 5.0
+    llm_max_output_tokens: int = 2048
+    llm_timeout_seconds: float = 12.0
+    max_rate_limit_wait_seconds: float = 25.0
     max_llm_calls_per_run: int = 10
     max_tokens_per_run: int = 30000
-    overall_deadline_seconds: float = 60.0
+    overall_deadline_seconds: float = 120.0
 
     backend_host: str = "127.0.0.1"
     backend_port: int = 8000
