@@ -530,7 +530,12 @@ def search_arxiv(
         "sortBy": "relevance",
         "sortOrder": "descending",
     }
-    resp = _request_with_backoff("https://export.arxiv.org/api/query", params=params)
+    resp = _request_with_backoff(
+        "https://export.arxiv.org/api/query",
+        params=params,
+        max_retries=1,
+        timeout=8.0,
+    )
     root = ET.fromstring(resp.text)
     papers: list[ExternalPaper] = []
     for entry in root.findall("atom:entry", ARXIV_NS):

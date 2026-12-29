@@ -107,6 +107,17 @@
   - `pytest backend/tests -v`: **`78 passed in 2.47s`** (network calls blocked).
   - `npm --prefix frontend run build`: **`✓ built in 477ms`**.
 
+### 5. Verify and Document
+- **Per-call logging verified**: Both LLM calls (`llm.py`) and academic API calls (`citation_apis.py`) record `provider`, `model`, `prompt_tokens`, `completion_tokens`, `total_tokens`, `rate_limit_wait_ms`, `elapsed_ms`, `retries`, `cache_hit`, and `error` in `backend/logs/<run_id>.json`.
+- **Timeout bug caught & fixed during live verification** (`backend/app/services/citation_apis.py`):
+  - `search_arxiv()` previously used default `max_retries=3, timeout=15.0` (~60s/query), stalling `citation_scout` for `161.45s`. Tightened to `max_retries=1, timeout=8.0`, reducing `citation_scout` to `32.26s` (5× faster).
+- **3 real end-to-end paper runs** (executed with `LLM_PROVIDER=gemini` override; `.env` left untouched):
+  - `verify-2602-11607` (*Scene-Aware Memory Discrimination*, 18p): `578.58s` | `101,702` tok | `630.56s` cumulative wait | `59` calls (`14` failed/retried: S2 `429`, arXiv timeouts, Gemini `504` → Groq revision queueing) | **5 kept, 2 rejected** (`defender: 2`) | **10/10 links OK**.
+  - `verify-2601-07611` (*DIAGPaper*, 11p): `212.58s` | `58,870` tok | `12.23s` cumulative wait | `40` calls (`7` failed/retried: arXiv timeouts, Groq TPD `429` → Gemini fallback) | **3 kept, 2 rejected** (`quote_verification: 1, defender: 1`) | **19/19 links OK**.
+  - `verify-2405-15793` (*SWE-agent*, 118p): `256.30s` | `75,843` tok | `8.84s` cumulative wait | `39` calls (`5` failed/retried: arXiv timeouts, S2 `429` → OpenAlex fallback) | **2 kept, 6 rejected** (`quote_verification: 1, defender: 5`) | **19/20 links OK** (`https://doi.org/10.52202/087202-0699` returned HTTP `403`).
+- **README updated** (`README.md`) to match the actual codebase: universal URL ingestion, `Reader → Planner → Citation Scout → Critics (×3) → Defender → Novelty Checker → Ranker`, per-provider RPM/TPM limiters, `/api/runs` + SSE + refresh recovery, `78` offline tests, and honest known limitations.
+- **Post-fix verification**: `pytest backend/tests -q` → **`78 passed in 2.20s`**.
+
 ## Known Limitations
 - Complex multi-column PDF tables extracted as plain text via PyMuPDF can occasionally split headers from numeric cells.
 - On Groq's 8,000 TPM free tier, long papers rely on chunking and automatic fallback to Gemini / OpenRouter when configured.
