@@ -1,10 +1,4 @@
-"""Stub implementations for all 7 GapScholar agents.
-
-Why stubs first?
-They let us build, wire, and test the entire LangGraph orchestration
-(parallel Critics via Send, one-time Defender->Critic revision loop,
-deterministic quote verification, and final ranking) with zero API calls.
-"""
+"""Offline fixtures for the four specialists and orchestrator synthesis."""
 
 from __future__ import annotations
 
@@ -16,11 +10,9 @@ from app.schemas import (
     CitationScoutOutput,
     DefendedGap,
     EvidenceItem,
-    ExternalPaper,
     FinalGapCard,
     NoveltyCheckedGap,
     ParsedPaper,
-    PlannerOutput,
     QuotedFact,
     ReaderOutput,
     RejectedGap,
@@ -64,89 +56,6 @@ def stub_reader(state: dict) -> dict:
             output_data={"title": output.title, "claims": len(output.claims)},
         )
     return {"reader_output": output}
-
-
-def stub_planner(state: dict) -> dict:
-    t0 = time.perf_counter()
-    output = PlannerOutput(
-        lenses=[
-            ReviewLens(
-                id="eval_validity",
-                name="Evaluation Validity",
-                description="Inspects benchmarks, baselines, and metric choices.",
-                rationale="Stub rationale for evaluation checks.",
-                questions=["Are key baselines missing?"],
-            ),
-            ReviewLens(
-                id="generalization",
-                name="Generalization & Scope",
-                description="Inspects out-of-distribution robustness and domain limits.",
-                rationale="Stub rationale for generalization checks.",
-                questions=["Does the method hold on unseen domains?"],
-            ),
-            ReviewLens(
-                id="reproducibility",
-                name="Method & Reproducibility",
-                description="Inspects ablations, compute cost, and missing details.",
-                rationale="Stub rationale for reproducibility checks.",
-                questions=["Are ablations sufficient to isolate each component?"],
-            ),
-        ]
-    )
-    logger = get_logger(state["run_id"])
-    if logger:
-        logger.log_agent(
-            "planner",
-            step="stub",
-            elapsed_ms=int((time.perf_counter() - t0) * 1000),
-            output_data={"lenses": [l.id for l in output.lenses]},
-        )
-    return {"lenses": output.lenses}
-
-
-def stub_citation_scout(state: dict) -> dict:
-    t0 = time.perf_counter()
-    related = [
-        ExternalPaper(
-            paper_id="s2:stub-rel-1",
-            title="Stub Related Work on Efficient Baselines",
-            authors=["A. Researcher", "B. Scientist"],
-            year=2025,
-            venue="StubConf",
-            abstract="A stub related paper returned by the mock Citation Scout.",
-            url="https://example.org/stub-rel-1",
-            relation="related",
-            source_api="semantic_scholar",
-        )
-    ]
-    citing = [
-        ExternalPaper(
-            paper_id="oa:stub-cit-1",
-            title="Stub Follow-Up Citing Study",
-            authors=["C. Author"],
-            year=2026,
-            venue="OpenAlex Stub",
-            abstract="A stub citing paper returned by the mock fallback API.",
-            url="https://example.org/stub-cit-1",
-            relation="citing",
-            source_api="openalex",
-        )
-    ]
-    output = CitationScoutOutput(
-        queries_used=[state["paper"].title[:60]],
-        sources_used=["semantic_scholar (stub)", "openalex (stub)"],
-        related_papers=related,
-        citing_papers=citing,
-    )
-    logger = get_logger(state["run_id"])
-    if logger:
-        logger.log_agent(
-            "citation_scout",
-            step="stub",
-            elapsed_ms=int((time.perf_counter() - t0) * 1000),
-            output_data={"related": len(related), "citing": len(citing)},
-        )
-    return {"citation_scout": output}
 
 
 def stub_critic(state: dict) -> dict:
@@ -246,7 +155,7 @@ def stub_defender(state: dict) -> dict:
             latest_by_id[g.gap_id] = g
 
     for gap in latest_by_id.values():
-        if gap.lens_id == "eval_validity" and gap.revision_count == 0:
+        if gap.lens_id == "review" and gap.revision_count == 0:
             gap_for_retry = gap.model_copy(
                 update={"defender_feedback": "Clarify which baseline comparison is missing."}
             )
@@ -337,13 +246,15 @@ def stub_ranker(state: dict) -> dict:
                 overall_score=overall,
                 ranking_note="Stub ranking based on preliminary feasibility.",
                 revision_count=item.gap.revision_count,
+                finding_kind="research_opportunity",
+                paper_grounded=True,
             )
         )
 
     logger = get_logger(state["run_id"])
     if logger:
         logger.log_agent(
-            "ranker",
+            "orchestrator",
             step="stub",
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
             input_data={"incoming": len(checked)},

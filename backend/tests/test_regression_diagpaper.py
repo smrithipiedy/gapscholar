@@ -18,7 +18,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.agents import critic, defender, novelty_checker, ranker, reader
+from app.agents import critic, defender, novelty_checker, reader
+from app.services import ranker
 from app.schemas import (
     CandidateGap,
     CitationScoutOutput,
@@ -322,7 +323,7 @@ def test_diagpaper_empty_retrieval_caps_novelty_and_confidence():
     assert checked_item.novelty_status == "not checked"
     assert checked_item.retrieval_coverage == "none"
     assert checked_item.literature_verified is False
-    assert "not checked" in checked_item.novelty_rationale.lower()
+    assert "not established by this search" in checked_item.novelty_rationale.lower()
 
     # Even if LLM tries to award novelty=5 and confidence='high', Ranker MUST cap both!
     fake_rank = RankerLLMOutput(

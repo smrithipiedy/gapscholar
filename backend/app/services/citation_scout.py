@@ -1,4 +1,4 @@
-"""Agent 3: Citation Scout — fetches related and citing papers from academic APIs.
+"""Literature search tool — fetches related and citing papers from academic APIs.
 
 Uses Semantic Scholar as primary, OpenAlex as automatic fallback, and arXiv for
 additional preprints. All requests are disk-cached and retried with exponential backoff.
@@ -66,7 +66,7 @@ def run_citation_scout(state: dict) -> dict:
     all_related = deduplicate_papers(all_related)
 
     # 2. If we found a Semantic Scholar paper ID matching the title, fetch citing papers too
-    s2_candidates = [p for p in all_related if p.source_api == "semantic_scholar"]
+    s2_candidates = [p for p in all_related if p.source_api == "semantic_scholar" and queries and p.title.casefold().strip() == queries[0].casefold().strip()]
     if s2_candidates:
         target_id = s2_candidates[0].paper_id
         try:
@@ -74,17 +74,6 @@ def run_citation_scout(state: dict) -> dict:
             all_citing.extend(citing)
         except Exception as exc:
             warnings.append(f"Could not fetch citing papers from Semantic Scholar ({exc}).")
-
-    # 3. Also run a lightweight OpenAlex/arXiv follow-up query if no citing papers were returned
-    if not all_citing and queries:
-        follow_q = f"{queries[0][:80]} benchmark evaluation"
-        extra, extra_sources, extra_warns = search_academic_papers(
-            follow_q, limit_per_source=4, relation="citing", include_arxiv=False
-        )
-        existing_ids = {p.paper_id for p in all_related}
-        all_citing.extend([p for p in extra if p.paper_id not in existing_ids])
-        sources_used.extend(extra_sources)
-        warnings.extend(extra_warns)
 
     all_citing = deduplicate_papers(all_citing)[:8]
     # Keep paper pool compact and clean for downstream LLM prompts
@@ -103,7 +92,7 @@ def run_citation_scout(state: dict) -> dict:
     logger = get_logger(state.get("run_id", ""))
     if logger:
         logger.log_agent(
-            "citation_scout",
+            "novelty_checker",
             step="search",
             started_at=started_at,
             elapsed_ms=elapsed_ms,

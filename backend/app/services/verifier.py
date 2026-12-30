@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Iterable
+from typing import Iterable, Optional
 
 from app.schemas import EvidenceItem, ExternalPaper, ParsedPaper
 
@@ -57,6 +57,53 @@ def _strip_edge_punctuation(s: str) -> str:
     return s.strip(" \"'`.,;:()[]{}<>…")
 
 
+def _match_quote_on_text(page_text: str, norm_quote: str, raw_quote: str) -> tuple[bool, str]:
+    norm_page = normalize_for_match(page_text)
+    if norm_quote in norm_page:
+        return True, "Exact match"
+
+    if "..." in norm_quote or "…" in raw_quote:
+        raw_parts = re.split(r"\.\.\.|…", norm_quote)
+        segments = [_strip_edge_punctuation(p) for p in raw_parts if len(_strip_edge_punctuation(p)) >= 12]
+        if segments and all(seg in norm_page for seg in segments):
+            pos = 0
+            ordered = True
+            for seg in segments:
+                found = norm_page.find(seg, pos)
+                if found == -1:
+                    ordered = False
+                    break
+                pos = found + len(seg)
+            if ordered:
+                return True, "Ordered ellipsis quote segments"
+
+    quote_tokens = re.findall(r"[a-z0-9]+", norm_quote)
+    page_tokens = re.findall(r"[a-z0-9]+", norm_page)
+    if len(quote_tokens) >= 4:
+        q_joined = " ".join(quote_tokens)
+        p_joined = " ".join(page_tokens)
+        if q_joined in p_joined:
+            return True, "Token-sequence match"
+
+    return False, ""
+
+
+def find_quote_page(paper: ParsedPaper, quote: str, min_chars: int = 12) -> tuple[Optional[int], str]:
+    """Search ALL pages of the paper for `quote`.
+
+    Returns (matching_1_indexed_page, match_kind) or (None, reason).
+    """
+    norm_quote = _strip_edge_punctuation(normalize_for_match(quote))
+    if len(norm_quote) < min_chars:
+        return None, f"Quote is too short ({len(norm_quote)} chars; minimum {min_chars}) to verify reliably."
+
+    for p in paper.pages:
+        ok, kind = _match_quote_on_text(p.text, norm_quote, quote)
+        if ok:
+            return p.page, kind
+    return None, "Quote not found verbatim on any page of the paper."
+
+
 def verify_quote_on_page(paper: ParsedPaper, page_num: int, quote: str, min_chars: int = 12) -> tuple[bool, str]:
     """Check deterministically whether `quote` appears verbatim on `page_num`.
 
@@ -69,53 +116,41 @@ def verify_quote_on_page(paper: ParsedPaper, page_num: int, quote: str, min_char
     if len(norm_quote) < min_chars:
         return False, f"Quote is too short ({len(norm_quote)} chars; minimum {min_chars}) to verify reliably."
 
-    page_text = paper.pages[page_num - 1].text
-    norm_page = normalize_for_match(page_text)
+    ok, kind = _match_quote_on_text(paper.pages[page_num - 1].text, norm_quote, quote)
+    if ok:
+        return True, f"{kind} verified on page {page_num}."
 
-    if norm_quote in norm_page:
-        return True, f"Exact match verified on page {page_num}."
+    found_page, _ = find_quote_page(paper, quote, min_chars=min_chars)
+    if found_page is not None and found_page != page_num:
+        return False, f"Quote not found on page {page_num} (appears on page {found_page} instead)."
 
-    # Allow quotes joined with ellipsis ("...") ONLY if every substantial segment matches on the same page
-    if "..." in norm_quote or "…" in quote:
-        raw_parts = re.split(r"\.\.\.|…", norm_quote)
-        segments = [_strip_edge_punctuation(p) for p in raw_parts if len(_strip_edge_punctuation(p)) >= 12]
-        if segments and all(seg in norm_page for seg in segments):
-            # Ensure segments appear in order on the page
-            pos = 0
-            ordered = True
-            for seg in segments:
-                found = norm_page.find(seg, pos)
-                if found == -1:
-                    ordered = False
-                    break
-                pos = found + len(seg)
-            if ordered:
-                return True, f"Ordered ellipsis quote segments verified on page {page_num}."
-
-    # Also allow ignoring minor punctuation differences (alphanumeric token sequence match)
-    quote_tokens = re.findall(r"[a-z0-9]+", norm_quote)
-    page_tokens = re.findall(r"[a-z0-9]+", norm_page)
-    if len(quote_tokens) >= 4:
-        q_joined = " ".join(quote_tokens)
-        p_joined = " ".join(page_tokens)
-        if q_joined in p_joined:
-            return True, f"Token-sequence match verified on page {page_num}."
-
-    # Check if the quote accidentally came from a different page so we can report a helpful reason
-    for p in paper.pages:
-        if p.page == page_num:
-            continue
-        if norm_quote in normalize_for_match(p.text):
-            return False, f"Quote not found on page {page_num} (appears on page {p.page} instead)."
+    # Distinguish math/footnote formatting differences from completely missing text
+    # WITHOUT weakening strict verbatim verification (still returns False).
+    math_stripped_q = re.sub(r"[^a-z]+", " ", norm_quote).strip()
+    math_stripped_p = re.sub(r"[^a-z]+", " ", normalize_for_match(paper.pages[page_num - 1].text)).strip()
+    q_words = [w for w in math_stripped_q.split() if len(w) >= 3]
+    if len(q_words) >= 5:
+        hits = sum(1 for w in q_words if w in math_stripped_p.split())
+        if hits / len(q_words) >= 0.85:
+            return (
+                False,
+                f"Not a verbatim match on page {page_num} (substantively similar text exists after ignoring math/footnote symbols; verify manually).",
+            )
 
     return False, f"Quote not found verbatim on page {page_num}."
 
 
-def verify_evidence_list(paper: ParsedPaper, evidence: list[EvidenceItem]) -> tuple[list[EvidenceItem], bool, str]:
+def verify_evidence_list(
+    paper: ParsedPaper,
+    evidence: list[EvidenceItem],
+    *,
+    auto_correct_page: bool = False,
+) -> tuple[list[EvidenceItem], bool, str]:
     """Verify every EvidenceItem in a gap's evidence list.
 
+    When `auto_correct_page=True`, search all pages; if a quote is found on a
+    different page than cited, correct `page` to the true page and mark verified.
     Returns (updated_evidence, all_passed, failure_reason).
-    Per project rule: if ANY quote fails verification, the gap is rejected.
     """
     if not evidence:
         return [], False, "No evidence quotes provided."
@@ -126,8 +161,15 @@ def verify_evidence_list(paper: ParsedPaper, evidence: list[EvidenceItem]) -> tu
 
     for item in evidence:
         ok, note = verify_quote_on_page(paper, item.page, item.quote)
+        page_out = item.page
+        if not ok and auto_correct_page:
+            found_page, kind = find_quote_page(paper, item.quote)
+            if found_page is not None:
+                ok = True
+                page_out = found_page
+                note = f"{kind} verified — auto-corrected page {item.page} -> {found_page}."
         updated.append(
-            item.model_copy(update={"verified": ok, "match_note": note})
+            item.model_copy(update={"page": page_out, "verified": ok, "match_note": note})
         )
         if not ok:
             all_passed = False
@@ -155,19 +197,25 @@ def filter_verified_papers(
 
 
 def sanitize_novelty_label(label: str) -> str:
-    """Guarantee we never output 'proven novel' or similar overclaims."""
+    """Normalize novelty label to the 4 allowed statuses; never output 'proven novel'."""
     low = (label or "").strip().lower()
-    if "proven" in low or low in ("novel", "definitely novel", "confirmed novel", "no match"):
-        return "no match found"
-    if low in ("no match found", "partial overlap", "direct overlap", "likely solved", "not checked"):
-        return low
-    if "direct" in low:
-        return "direct overlap"
-    if "solved" in low or "exists" in low:
-        return "likely solved"
-    if "partial" in low or "overlap" in low or "related" in low:
-        return "partial overlap"
-    return "no match found"
+    if low == "not checked":
+        return "not checked"
+    if "proven" in low or low in (
+        "novel",
+        "definitely novel",
+        "confirmed novel",
+        "no match",
+        "no match found",
+        "not found in searched sources",
+        "not found",
+    ):
+        return "not found in searched sources"
+    if low in ("already studied", "direct overlap", "likely solved", "already solved") or "direct" in low or "solved" in low:
+        return "already studied"
+    if low in ("partly studied", "partial overlap", "partially studied") or "partial" in low or "overlap" in low or "related" in low:
+        return "partly studied"
+    return "not checked"
 
 
 # ---------------------------------------------------------------------------
@@ -508,3 +556,16 @@ def format_evidence_ledger(reader, *, max_rows: int = 80) -> str:
                 f"-> Supported by: {cs.supporting_experiment}"
             )
     return "\n".join(lines) if lines else "(Evidence ledger is empty — inspect full paper text.)"
+
+
+def format_component_io(reader) -> str:
+    """Format each component's real inputs and outputs for Critics and Defender."""
+    if reader is None:
+        return "(No component I/O map available.)"
+    items = getattr(reader, "component_io", []) or []
+    if not items:
+        return "(No explicit component I/O entries extracted — verify against full paper method text.)"
+    lines = ["COMPONENT INPUTS & OUTPUTS (do NOT propose experiments changing inputs a component never uses):"]
+    for c in items:
+        lines.append(f"- {c.component} (p.{c.page}) | Inputs: {c.inputs} | Outputs: {c.outputs}")
+    return "\n".join(lines)

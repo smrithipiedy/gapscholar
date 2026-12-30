@@ -14,17 +14,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.services import citation_apis
 from app.services.citation_apis import (
     _GlobalRateLimiter,
-    _clean_optional_key,
     search_academic_papers,
     search_openalex,
 )
 
 
-def test_clean_optional_key():
-    assert _clean_optional_key("") == ""
-    assert _clean_optional_key("   ") == ""
-    assert _clean_optional_key("your_s2_key_here") == ""
-    assert _clean_optional_key("real-secret-key") == "real-secret-key"
+def test_scholar_key_is_server_side_only():
+    from app.config import Settings
+    settings = Settings(_env_file=None, semantic_scholar_api_key="unused", openalex_api_key="unused")
+    with patch.object(citation_apis, "get_settings", return_value=settings):
+        assert citation_apis._scholar_headers() == {"x-api-key": "unused"}
+    assert "unused" not in settings.model_dump_json()
+    assert "openalex_api_key" not in settings.model_dump()
 
 
 def test_global_rate_limiter_enforces_1_rps_across_threads():
@@ -84,7 +85,7 @@ def test_429_retries_with_backoff_and_respects_rate_limiter():
     mock_sleep.assert_called_once_with(2.0)  # honored Retry-After header
 
 
-def test_openalex_passes_api_key_when_set_and_works_keyless():
+def test_openalex_ignores_legacy_credentials():
     fake_resp = MagicMock()
     fake_resp.json.return_value = {
         "results": [
@@ -108,7 +109,7 @@ def test_openalex_passes_api_key_when_set_and_works_keyless():
         papers = search_openalex("test query", limit=3)
 
     assert len(papers) == 1
-    assert mock_req.call_args.kwargs["params"]["api_key"] == "oa-secret-123"
+    assert "api_key" not in mock_req.call_args.kwargs["params"]
 
 
 def test_search_falls_back_to_openalex_when_s2_fails():
@@ -127,3 +128,32 @@ def test_search_falls_back_to_openalex_when_s2_fails():
     assert sources == ["openalex"]
     assert len(papers) == 1
     assert any("falling back to OpenAlex" in w for w in warns)
+
+
+def test_long_retry_after_pauses_scholar_without_blocking_fallback():
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.get.return_value = httpx.Response(429, headers={"Retry-After": "180"})
+    with (
+        patch.object(citation_apis, "_S2_COOLDOWN_UNTIL", 0),
+        patch.object(citation_apis.time, "monotonic", return_value=10),
+        patch.object(citation_apis.httpx, "Client", return_value=client),
+        patch.object(citation_apis._GLOBAL_RATE_LIMITER, "wait"),
+        patch.object(citation_apis, "_read_cache", return_value=None),
+        patch.object(citation_apis, "search_openalex", return_value=[]) as fallback,
+    ):
+        for query in ("first", "second"):
+            _, _, warnings = search_academic_papers(query, include_arxiv=False)
+            assert any("429" in w for w in warnings)
+        assert citation_apis._S2_COOLDOWN_UNTIL == 190
+        client.get.assert_called_once()
+        assert fallback.call_count == 2
+
+
+def test_arxiv_query_requires_each_search_term():
+    response = MagicMock(text='<feed xmlns="http://www.w3.org/2005/Atom"/>')
+    with (patch.object(citation_apis, "_read_cache", return_value=None),
+          patch.object(citation_apis, "_write_cache"),
+          patch.object(citation_apis, "_request_with_backoff", return_value=response) as request):
+        citation_apis.search_arxiv("multi-agent orchestration validation")
+    assert request.call_args.kwargs["params"]["search_query"] == '(all:"multi agent" OR all:"multi-agent") AND all:"orchestration" AND all:"validation"'

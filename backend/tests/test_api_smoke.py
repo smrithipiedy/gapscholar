@@ -43,7 +43,7 @@ def test_api_health_and_live_sse_stream():
     assert "model_state" in body
 
     fake_settings = MagicMock(
-        active_api_key_configured=True,
+
         active_provider="groq",
         active_model="openai/gpt-oss-120b",
         max_pdf_mb=50,
@@ -51,6 +51,7 @@ def test_api_health_and_live_sse_stream():
     )
     pdf_bytes = _make_sample_pdf_bytes()
     with (
+        patch.object(main_mod, "configuration_error", return_value=None),
         patch.object(main_mod, "get_settings", return_value=fake_settings),
         patch.object(main_mod, "build_live_graph", side_effect=build_stub_graph),
     ):
@@ -82,13 +83,14 @@ def test_api_health_and_live_sse_stream():
 
     result_payload = next(data for name, data in events if name == "result")
     assert result_payload["mode"] == "live"
-    assert len(result_payload["top_gaps"]) == 3
+    assert len(result_payload["top_gaps"]) == 1
+    assert {d["agent"] for n, d in events if n == "agent_update"} == {"reader", "critic", "defender", "novelty_checker"}
     assert "GapScholar Report" in result_payload["markdown_report"]
 
     run_id = result_payload["run_id"]
     r_log = client.get(f"/api/logs/{run_id}")
     assert r_log.status_code == 200
-    assert len(r_log.json()["agents"]) >= 7
+    assert len(r_log.json()["agents"]) >= 6
 
     r_md = client.get(f"/api/report/{run_id}.md")
     assert r_md.status_code == 200
@@ -103,3 +105,11 @@ def test_api_rejects_non_pdf_upload():
     )
     assert r.status_code == 400
     assert "pdf" in r.json()["detail"].lower()
+
+
+def test_private_pilot(monkeypatch):
+    client = TestClient(main_mod.app)
+    monkeypatch.setenv("GAPSCHOLAR_PASSWORD", "test-only")
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/logs/missing").status_code == 401
+    assert client.get("/api/logs/missing", auth=("scholar", "test-only")).status_code == 404

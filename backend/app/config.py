@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import SecretStr, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Project root is one directory above `backend/`
@@ -19,19 +20,35 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # LLM provider: "groq" (default) or "gemini"
-    llm_provider: str = "groq"
+    semantic_scholar_api_key: SecretStr = SecretStr("")
+    groq_api_key: SecretStr = SecretStr("")
+    gemini_api_key: SecretStr = SecretStr("")
+    gemini_model: str = Field(default="", pattern=r"^[a-zA-Z0-9._-]*$")
+    prefer_gemini: bool = False
+    groq_model: str = ""
+    defender_model: str = ""
+    reader_model: str = ""
+    critic_model: str = ""
+    ranker_model: str = ""
+    novelty_checker_model: str = ""
+    baseline_model: str = ""
 
-    groq_api_key: str = ""
-    groq_model: str = "llama-3.3-70b-versatile"
+    def route(self, role: str) -> tuple[str, str]:
+        field = "ranker" if role == "orchestrator" else role
+        spec = getattr(self, f"{field}_model", "") if field else ""
+        if self.prefer_gemini and self.gemini_model:
+            return "gemini", self.gemini_model
+        if spec:
+            provider, sep, name = spec.partition(":")
+            if not sep:
+                return ("gemini" if spec.startswith("gemini-") else "groq"), spec
+            if provider not in ("gemini", "groq") or not name:
+                raise ValueError(f"Invalid provider configuration for {role}")
+            return provider, name
+        if role == "reader" and self.gemini_model:
+            return "gemini", self.gemini_model
+        return "groq", "qwen/qwen3.8-27b" if role == "defender" else self.active_model
 
-    # Optional Gemini configuration (larger free-tier context/TPM than Groq on-demand)
-    gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
-
-    semantic_scholar_api_key: str = ""
-    openalex_api_key: str = ""
-    openalex_email: str = ""  # Legacy; mailto no longer increases OpenAlex rate limits
     academic_api_rps: float = 0.9  # Safely below S2's strict 1 req/sec cumulative limit
 
     backend_host: str = "127.0.0.1"
@@ -44,28 +61,11 @@ class Settings(BaseSettings):
 
     @property
     def active_provider(self) -> str:
-        p = (self.llm_provider or "groq").strip().lower()
-        return p if p in ("groq", "gemini") else "groq"
+        return "groq"
 
     @property
     def active_model(self) -> str:
-        return self.gemini_model if self.active_provider == "gemini" else self.groq_model
-
-    @property
-    def active_api_key_configured(self) -> bool:
-        key = self.gemini_api_key if self.active_provider == "gemini" else self.groq_api_key
-        k = (key or "").strip()
-        return bool(k and not k.lower().startswith("your_"))
-
-    @property
-    def reader_max_chars(self) -> int:
-        # Keep Reader/Baseline fast and under Groq's 8,000 TPM free tier.
-        return 24000 if self.active_provider == "gemini" else 9500
-
-    @property
-    def agent_max_chars(self) -> int:
-        # Critics run 3x in parallel; ~5,000 chars keeps all 3 fast & under Groq's 8k TPM cap.
-        return 16000 if self.active_provider == "gemini" else 5000
+        return self.groq_model or "openai/gpt-oss-120b"
 
     @property
     def max_pdf_bytes(self) -> int:

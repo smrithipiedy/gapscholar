@@ -1,4 +1,4 @@
-"""Agent 7: Ranker — deduplicates, calibrates scores & confidence, and returns top 5 gaps."""
+"""Orchestrator synthesis and deterministic evidence checks."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ import json
 
 from langchain_core.prompts import ChatPromptTemplate
 
-from app.schemas import ConfidenceLevel, FinalGapCard, NoveltyCheckedGap, RankerLLMOutput, RejectedGap
-from app.services.llm import DATA_SECURITY_RULE, invoke_structured
+from app.schemas import ConfidenceLevel, FinalGapCard, FindingKind, NoveltyCheckedGap, RankerLLMOutput, RejectedGap
+from app.services.llm import DATA_SECURITY_RULE, invoke_structured, wrap_paper_data
 from app.services.logger import get_logger
 from app.services.verifier import deduplicate_candidate_gaps
 
@@ -15,7 +15,7 @@ RANKER_PROMPT = ChatPromptTemplate.from_messages([
     (
         "system",
         (
-            "You are the Ranker agent in GapScholar.\n"
+            "You are the GapScholar orchestrator. Prioritise findings after reviewing specialist evidence.\n"
             f"{DATA_SECURITY_RULE}\n\n"
             "Score each verified research gap from 1 (weak) to 5 (strong) on:\n"
             "- `evidence_score`: strength and directness of the verified quotes (penalize weak/speculative gaps).\n"
@@ -26,8 +26,6 @@ RANKER_PROMPT = ChatPromptTemplate.from_messages([
             "- `feasibility_score`: how practical and testable the suggested experiment is.\n"
             "Assign `confidence` ('low', 'medium', or 'high') strictly matching evidence quality:\n"
             "- ANY 'not checked' item (novelty or defender) MUST get `confidence='low'`.\n"
-            "Merge rule: set `duplicate_of_gap_id` on the weaker gap ONLY if ONE single experiment would answer BOTH gaps.\n"
-            "Do NOT merge gaps that require different experiments, even if they share vocabulary.\n"
             "Never pad the list; returning zero ranked gaps is allowed when none are well-supported."
         ),
     ),
@@ -47,16 +45,79 @@ def _weighted_score(ev: int, nov: int, feas: int) -> float:
 def _calibrate_novelty_score(raw_score: int, item: NoveltyCheckedGap) -> int:
     """Deterministically cap novelty score when literature verification is weak or overlap exists."""
     score = raw_score
-    if not item.literature_verified or item.retrieval_coverage == "none":
+    if item.novelty_status == "not checked" or not item.literature_verified or item.retrieval_coverage == "none":
         score = min(score, 2)
     elif item.retrieval_coverage == "limited":
         score = min(score, 3)
 
-    if item.novelty_status == "direct overlap":
+    if item.novelty_status in ("direct overlap", "already studied"):
         score = min(score, 2)
-    elif item.novelty_status == "partial overlap":
+    if item.novelty_status in ("partial overlap", "partly studied"):
         score = min(score, 3)
     return max(1, min(5, score))
+
+
+def _classify_finding(item: NoveltyCheckedGap) -> tuple[FindingKind, bool, str]:
+    """Deterministically separate paper-level grounding from external literature novelty.
+
+    Never emit 'partially_addressed_opportunity' or 'research_opportunity' when novelty
+    verification failed or is 'not checked'. Never imply limited retrieval establishes novelty.
+    """
+    paper_grounded = (
+        bool(item.gap.evidence)
+        and all(e.verified for e in item.gap.evidence)
+        and item.defender_action in ("keep", "narrow")
+        and item.quote_supports_claim
+        and item.classification not in ("already_addressed", "unsupported")
+    )
+    if item.novelty_status == "not checked" or not item.literature_verified:
+        if paper_grounded:
+            return (
+                "paper_level_limitation",
+                True,
+                "Supported within this paper only; external novelty is not established by this search.",
+            )
+        return (
+            "novelty_unresolved",
+            False,
+            "Verification incomplete; external novelty is not established by this search.",
+        )
+
+    broad = (getattr(item, "broad_question_status", "") or "").lower()
+    if (
+        item.novelty_status in ("partly studied", "partial overlap")
+        or broad in ("partly studied", "already studied")
+        or (bool(item.closest_work) and item.novelty_status not in ("already studied", "direct overlap", "likely solved"))
+    ):
+        return (
+            "partially_addressed_opportunity",
+            paper_grounded,
+            "Paper-grounded limitation; broad question is partly studied in retrieved literature. "
+            "Only the narrower proposed test remains unresolved (not worldwide novelty).",
+        )
+    if (
+        item.novelty_status in ("not found in searched sources", "no match found")
+        and item.literature_verified
+        and item.retrieval_coverage == "adequate"
+        and getattr(item, "freshness_status", "unknown") != "stale_cache_only"
+        and not item.closest_work
+    ):
+        return (
+            "research_opportunity",
+            paper_grounded,
+            "Adequate search found no matching work in queried sources (still not proven globally novel).",
+        )
+    if paper_grounded:
+        return (
+            "paper_level_limitation",
+            True,
+            "Supported within this paper only; retrieval coverage is insufficient to claim worldwide novelty.",
+        )
+    return (
+        "novelty_unresolved",
+        paper_grounded,
+        "Verification incomplete; external novelty is not established by this search.",
+    )
 
 
 def _calibrate_evidence_score(raw_score: int, item: NoveltyCheckedGap) -> int:
@@ -94,7 +155,7 @@ def _calibrate_confidence(
         or item.retrieval_coverage == "none"
     ):
         level = min(level, 1)  # medium max (speculative hypotheses never get 'high')
-    elif item.retrieval_coverage == "limited" and ev_score < 4:
+    elif item.retrieval_coverage == "limited":
         level = min(level, 1)
     return ("low", "medium", "high")[level]
 
@@ -118,7 +179,7 @@ def run_ranker(state: dict, *, llm=None) -> dict:
     if not incoming:
         if logger:
             logger.log_agent(
-                "ranker",
+                "orchestrator",
                 step="rank",
                 input_data={"incoming": 0},
                 output_data={"top_gaps": 0},
@@ -132,6 +193,7 @@ def run_ranker(state: dict, *, llm=None) -> dict:
         if (
             item.classification in ("already_addressed", "unsupported")
             or item.defender_action == "reject"
+            or not item.gap.evidence or not all(e.verified for e in item.gap.evidence)
             or not item.quote_supports_claim
         ):
             blocked_rejected.append(
@@ -151,8 +213,7 @@ def run_ranker(state: dict, *, llm=None) -> dict:
     if not eligible:
         return {"final_gaps": [], "rejected_gaps": blocked_rejected}
 
-    # 1. Conservative dedup only when problems are essentially the same;
-    #    LLM handles semantic "one experiment would answer both" merging via duplicate_of_gap_id.
+    # Deterministic deduplication preserves distinct experiments.
     checked, dup_rejected = _dedupe_checked_items(eligible)
     dup_rejected = [*blocked_rejected, *dup_rejected]
 
@@ -169,6 +230,7 @@ def run_ranker(state: dict, *, llm=None) -> dict:
             "partially_addresses": item.partially_addresses,
             "title": item.gap.title,
             "problem": item.gap.problem,
+            "evidence": [e.quote for e in item.gap.evidence],
             "evidence_count": len([e for e in item.gap.evidence if e.verified]),
             "defender_challenge": item.defender_challenge,
             "novelty_status": item.novelty_status,
@@ -179,61 +241,71 @@ def run_ranker(state: dict, *, llm=None) -> dict:
             "preliminary_feasibility": item.gap.preliminary_feasibility,
         }
         for item in checked
+        if item.novelty_status != "not checked" and item.literature_verified and item.defender_action != "not checked"
     ]
 
-    parsed, telemetry = invoke_structured(
-        prompt=RANKER_PROMPT,
-        schema=RankerLLMOutput,
-        variables={"gaps_json": json.dumps(payload, indent=2)},
-        temperature=0.1,
-        llm=llm,
-        prefer_strong=True,
-    )
-
-    score_map = {s.gap_id: s for s in parsed.ranked}
-    valid_ids = {item.gap.gap_id for item in checked}
+    warnings = []
+    score_map, telemetry = {}, {}
+    if payload:
+        try:
+            parsed, telemetry = invoke_structured(
+                prompt=RANKER_PROMPT,
+                schema=RankerLLMOutput,
+                variables={"gaps_json": wrap_paper_data(json.dumps(payload))},
+                temperature=0.1,
+                llm=llm,
+                agent_name="orchestrator",
+            )
+            score_map = {score.gap_id: score for score in parsed.ranked}
+        except Exception as exc:
+            score_map, telemetry = {}, {}
+            warnings.append(f"Prioritisation failed. Preserving findings for review. {str(exc)[:100]}")
     cards: list[FinalGapCard] = []
 
     for item in checked:
         sc = score_map.get(item.gap.gap_id)
         if sc is not None:
-            # Skip semantic duplicate explicitly flagged by Ranker (if target exists)
-            dup_target = (sc.duplicate_of_gap_id or "").strip()
-            if dup_target and dup_target != item.gap.gap_id and dup_target in valid_ids:
-                dup_rejected.append(
-                    RejectedGap(
-                        gap_id=item.gap.gap_id,
-                        lens_name=item.gap.lens_name,
-                        title=item.gap.title,
-                        stage="duplicate",
-                        reason=f"Semantic duplicate of '{dup_target}' flagged during ranking.",
-                        evidence=item.gap.evidence,
-                        closest_work=item.closest_work,
-                    )
-                )
-                continue
             ev_s = sc.evidence_score
             raw_nov_s = sc.novelty_score
             feas_s = sc.feasibility_score
             raw_conf = sc.confidence
             note = sc.ranking_note
-            exp = sc.suggested_experiment.strip() or item.gap.suggested_experiment
+            exp = item.gap.suggested_experiment
         else:
-            ev_s = 3
-            raw_nov_s = 4 if item.novelty_status == "no match found" else 2
+            finding_kind_tmp, is_grounded_tmp, _ = _classify_finding(item)
+            ev_s = 3 if is_grounded_tmp else 2
+            raw_nov_s = 1
             feas_s = item.gap.preliminary_feasibility
-            raw_conf = "medium"
-            note = "Ranked using default fallback rubric."
+            raw_conf = "low"
+            note = (
+                "Supported as a paper-level limitation; external novelty is unresolved."
+                if finding_kind_tmp == "paper_level_limitation"
+                else "Ranking skipped pending evidence checks."
+                if item.defender_action == "not checked" or item.novelty_status == "not checked" or not item.literature_verified
+                else "Ranking requested but no score returned."
+            )
             exp = item.gap.suggested_experiment
 
         # Apply independent deterministic calibration guardrails
+        finding_kind, paper_grounded, novelty_caveat = _classify_finding(item)
         ev_s = _calibrate_evidence_score(ev_s, item)
         nov_s = _calibrate_novelty_score(raw_nov_s, item)
+        if finding_kind == "paper_level_limitation":
+            nov_s = min(nov_s, 2)
         conf = _calibrate_confidence(raw_conf, ev_s, item)
+
+        eff_broad = getattr(item, "broad_question_status", "") or ""
+        eff_remaining = getattr(item, "remaining_test_scope", "") or ""
+        if finding_kind == "partially_addressed_opportunity" and eff_broad in ("", "not checked"):
+            eff_broad = "partly studied"
+        elif finding_kind in ("paper_level_limitation", "novelty_unresolved"):
+            eff_broad = "not checked"
+            eff_remaining = ""
 
         cards.append(
             FinalGapCard(
                 rank=0,
+                ranking_complete=sc is not None,
                 gap_id=item.gap.gap_id,
                 lens_name=item.gap.lens_name,
                 title=item.gap.title,
@@ -249,6 +321,12 @@ def run_ranker(state: dict, *, llm=None) -> dict:
                 support_check_note=item.support_check_note,
                 novelty_status=item.novelty_status,
                 novelty_rationale=item.novelty_rationale,
+                search_date=item.search_date,
+                searched_at=getattr(item, "searched_at", ""),
+                freshness_status=getattr(item, "freshness_status", "unknown"),
+                sources_queried=getattr(item, "sources_queried", []),
+                partial_failures=getattr(item, "partial_failures", []),
+                search_queries=item.search_queries,
                 closest_work=item.closest_work,
                 suggested_experiment=exp,
                 confidence=conf,
@@ -267,36 +345,27 @@ def run_ranker(state: dict, *, llm=None) -> dict:
                 classification=item.classification,
                 partially_addresses=item.partially_addresses,
                 contradictory_evidence=item.contradictory_evidence,
+                finding_kind=finding_kind,
+                paper_grounded=paper_grounded,
+                novelty_caveat=novelty_caveat,
+                broad_question_status=eff_broad,
+                remaining_test_scope=eff_remaining,
+                source_evidence=getattr(item, "source_evidence", []),
             )
         )
 
     cards.sort(key=lambda c: (c.overall_score, c.evidence_score, c.novelty_score), reverse=True)
-    top_5 = [c.model_copy(update={"rank": i}) for i, c in enumerate(cards[:5], start=1)]
-    overflow = [
-        RejectedGap(
-            gap_id=c.gap_id,
-            lens_name=c.lens_name,
-            title=c.title,
-            stage="ranker_overflow",
-            reason=f"Verified, but ranked below top 5 (overall score {c.overall_score:.2f}/5).",
-            evidence=c.evidence,
-            closest_work=c.closest_work,
-        )
-        for c in cards[5:]
-    ]
-
-    all_rejected = [*dup_rejected, *overflow]
+    ranked = [c.model_copy(update={"rank": i}) for i, c in enumerate(cards, start=1)]
     if logger:
         logger.log_agent(
-            "ranker",
+            "orchestrator",
             step="rank",
             **telemetry,
             input_data={"incoming": len(incoming), "after_dedup": len(checked)},
             output_data={
-                "top_ids": [c.gap_id for c in top_5],
+                "top_ids": [c.gap_id for c in ranked],
                 "duplicates_merged": len(dup_rejected),
-                "overflow_count": len(overflow),
             },
         )
 
-    return {"final_gaps": top_5, "rejected_gaps": all_rejected}
+    return {"final_gaps": ranked, "rejected_gaps": dup_rejected, "warnings": warnings}

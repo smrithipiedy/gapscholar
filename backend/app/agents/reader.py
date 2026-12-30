@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+
 from langchain_core.prompts import ChatPromptTemplate
 
-from app.config import get_settings
 from app.schemas import ParsedPaper, QuotedFact, ReaderOutput
 from app.services.llm import (
     DATA_SECURITY_RULE,
@@ -13,8 +13,11 @@ from app.services.llm import (
     wrap_paper_data,
 )
 from app.services.logger import get_logger
-from app.services.pdf_loader import format_paper_with_pages
 from app.services.verifier import verify_quote_on_page
+
+
+class ReaderFailedError(RuntimeError):
+    """Raised when Reader fails on both chunk sizes."""
 
 READER_PROMPT = ChatPromptTemplate.from_messages([
     (
@@ -23,6 +26,9 @@ READER_PROMPT = ChatPromptTemplate.from_messages([
             "You are the Reader agent in GapScholar, a scientific peer-review system.\n"
             f"{DATA_SECURITY_RULE}\n\n"
             "Read the FULL provided paper text and build an accurate evidence ledger. "
+            "Support ALL paper types: experimental, theoretical, conceptual, architectural, and survey papers "
+            "(do NOT require experiments — extract assumptions, unvalidated proposals, missing evaluations, "
+            "limitations, and future-work directions even when no tables exist). "
             "Each page is labeled `[Page N]`.\n"
             "Extract:\n"
             "1. `evidence_ledger`: list EVERY experiment in the paper — including EVERY table row "
@@ -33,9 +39,11 @@ READER_PROMPT = ChatPromptTemplate.from_messages([
             "2. `claim_support`: list EACH claim the authors make and the `supporting_experiment` "
             "(matching experiment_id/table ref, or 'none'), `support_strength` ('direct', 'partial', "
             "or 'none'), verbatim `quote`, and `page`.\n"
-            "3. `experiments_and_ablations`: component ablations (e.g. Table N), model-level comparisons, "
+            "3. `component_io`: for EACH component/module in the proposed method, list its REAL `inputs` "
+            "and `outputs` exactly as defined in the paper (and `page`).\n"
+            "4. `experiments_and_ablations`: component ablations (e.g. Table N), model-level comparisons, "
             "correlation analyses, human evaluations, error analyses, case studies, and runtime/cost.\n"
-            "4. `claims`, `method`, `datasets`, `metrics`, `limitations`, and `future_work`.\n"
+            "5. `claims`, `method`, `datasets`, `metrics`, `limitations`, and `future_work`.\n"
             "For EVERY item in claims, method, datasets, metrics, experiments_and_ablations, limitations, and future_work:\n"
             "- Copy a short, EXACT verbatim quote (15-160 characters) from the PDF text.\n"
             "- Set `page` to the exact 1-indexed `[Page N]` where that quote appears.\n"
@@ -90,6 +98,16 @@ def _merge_reader_outputs(base: ReaderOutput, extra: ReaderOutput) -> ReaderOutp
             ledger.append(row)
     base.evidence_ledger = ledger
 
+    # Merge component_io entries
+    comp_io = list(base.component_io)
+    seen_io = {c.component.strip().lower() for c in comp_io}
+    for c in extra.component_io:
+        key = c.component.strip().lower()
+        if key not in seen_io:
+            seen_io.add(key)
+            comp_io.append(c)
+    base.component_io = comp_io
+
     # Merge claim_support entries
     claims_sup = list(base.claim_support)
     seen_cs = {(c.claim.strip().lower(), c.page) for c in claims_sup}
@@ -105,75 +123,56 @@ def _merge_reader_outputs(base: ReaderOutput, extra: ReaderOutput) -> ReaderOutp
     return base
 
 
-def _chunk_paper_by_sections(paper: ParsedPaper, max_chars: int, *, max_chunks: int = 6) -> tuple[list[str], bool]:
-    """Split a paper sequentially so ALL pages are read without dropping middle sections.
-
-    Returns (chunks, full_paper_read).
-    """
-    blocks = [f"[Page {p.page}]\n{p.text}\n" for p in paper.pages]
-    total_chars = sum(len(b) for b in blocks)
-    if total_chars <= max_chars:
-        return ["\n".join(blocks)], True
-
-    chunks: list[str] = []
-    cur: list[str] = []
-    cur_len = 0
-    for block in blocks:
-        if cur and cur_len + len(block) > max_chars:
-            chunks.append("\n".join(cur))
-            cur = []
-            cur_len = 0
-            if len(chunks) >= max_chunks:
-                return chunks, False
-        if len(block) > max_chars:
-            cur.append(block[:max_chars])
-            cur_len = max_chars
-        else:
-            cur.append(block)
-            cur_len += len(block)
-    if cur:
-        chunks.append("\n".join(cur))
-    return chunks, True
+def _reader_chunks(paper: ParsedPaper, limit: int) -> list[str]:
+    """Keep the page reference on every fragment, including oversized pages."""
+    chunks = []
+    current = ""
+    for page in paper.pages:
+        label = f"[Page {page.page}]\n"
+        width = limit - len(label) - 1
+        for offset in range(0, len(page.text), width):
+            block = label + page.text[offset:offset + width] + "\n"
+            if len(current) + len(block) > limit:
+                chunks.append(current)
+                current = ""
+            current += block
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def run_reader(state: dict, *, llm=None) -> dict:
     paper: ParsedPaper = state["paper"]
-    max_chars = get_effective_max_chars("reader")
-    if llm is None:
-        chunks, full_paper_read = _chunk_paper_by_sections(paper, max_chars)
-    else:
-        chunks, full_paper_read = [format_paper_with_pages(paper, max_chars=max_chars)], True
+    limit = get_effective_max_chars("reader")
+    from app.config import get_settings
+    settings = get_settings()
+    use_backup = settings.route("reader")[0] == "gemini" and bool(settings.groq_api_key.get_secret_value())
+    warnings = []
+    for size in (limit, min(7000, limit // 2)):
+        chunks = _reader_chunks(paper, size)
+        if not chunks:
+            raise ReaderFailedError("No readable paper text.")
+        parsed = None
+        totals = dict(prompt_tokens=0, completion_tokens=0, total_tokens=0, elapsed_ms=0)
+        try:
+            for chunk in chunks:
+                part, telemetry = invoke_structured(
+                    prompt=READER_PROMPT, schema=ReaderOutput,
+                    variables={"title": paper.title, "paper_data": wrap_paper_data(chunk)},
+                    temperature=0.1, llm=llm, agent_name="reader", force_groq=use_backup and size != limit,
+                )
+                for key in totals:
+                    totals[key] += telemetry.get(key, 0)
+                parsed = part if parsed is None else _merge_reader_outputs(parsed, part)
+            telemetry = {**telemetry, **totals}
+            break
+        except Exception as exc:
+            if size != limit:
+                raise ReaderFailedError(f"{warnings[0]} Second pass failed: {exc}") from exc
+            target = "Groq" if use_backup else "the same provider"
+            warnings.append(f"First reading pass failed ({str(exc)[:120]}). Retried smaller sections on {target}.")
 
-    merged: ReaderOutput | None = None
-    total_prompt = 0
-    total_completion = 0
-    total_elapsed = 0
-    last_telemetry: dict = {}
-
-    for chunk_text in chunks:
-        parsed, telemetry = invoke_structured(
-            prompt=READER_PROMPT,
-            schema=ReaderOutput,
-            variables={"title": paper.title, "paper_data": wrap_paper_data(chunk_text)},
-            temperature=0.1,
-            llm=llm,
-        )
-        total_prompt += telemetry.get("prompt_tokens", 0)
-        total_completion += telemetry.get("completion_tokens", 0)
-        total_elapsed += telemetry.get("elapsed_ms", 0)
-        last_telemetry = telemetry
-        merged = parsed if merged is None else _merge_reader_outputs(merged, parsed)
-
-    assert merged is not None
-    parsed = merged
-    telemetry = {
-        **last_telemetry,
-        "elapsed_ms": total_elapsed,
-        "prompt_tokens": total_prompt,
-        "completion_tokens": total_completion,
-        "total_tokens": total_prompt + total_completion,
-    }
-
+    full_paper_read = len(paper.pages) == paper.num_pages and all(p.text.strip() for p in paper.pages)
     # Code-verify every extracted quote so downstream agents only see grounded facts
     total_verified = 0
     total_dropped = 0
@@ -184,8 +183,7 @@ def run_reader(state: dict, *, llm=None) -> dict:
         total_verified += ok_count
         total_dropped += drop_count
 
-    # Verify optional quotes inside evidence_ledger and claim_support (clear invalid quotes,
-    # keep rows whose page number is inside the extracted paper range).
+    # Discard rows with fabricated quotations instead of preserving their claims.
     clean_ledger = []
     for row in parsed.evidence_ledger:
         if row.page < 1 or row.page > len(paper.pages):
@@ -193,7 +191,8 @@ def run_reader(state: dict, *, llm=None) -> dict:
         if row.quote:
             ok, _ = verify_quote_on_page(paper, row.page, row.quote)
             if not ok:
-                row = row.model_copy(update={"quote": ""})
+                total_dropped += 1
+                continue
         clean_ledger.append(row)
     parsed.evidence_ledger = clean_ledger
 
@@ -204,7 +203,8 @@ def run_reader(state: dict, *, llm=None) -> dict:
         if cs.quote:
             ok, _ = verify_quote_on_page(paper, cs.page, cs.quote)
             if not ok:
-                cs = cs.model_copy(update={"quote": ""})
+                total_dropped += 1
+                continue
         clean_claims_sup.append(cs)
     parsed.claim_support = clean_claims_sup
 
@@ -237,4 +237,6 @@ def run_reader(state: dict, *, llm=None) -> dict:
             },
         )
 
-    return {"reader_output": parsed}
+    return {"reader_output": parsed, "warnings": warnings if full_paper_read else [*warnings,
+        "Some pages had no extracted text. Review figures, scans and tables manually."
+    ]}

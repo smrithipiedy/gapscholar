@@ -11,19 +11,25 @@ Endpoints:
 from __future__ import annotations
 
 import json
+import base64
+import secrets
+import os
 import threading
 import uuid
-from typing import AsyncIterator, Literal, Optional
+from pathlib import Path
+from typing import Iterator, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
-from app.agents.baseline import run_baseline
+from app.services.baseline import run_baseline
 from app.config import get_settings
 from app.graph import build_live_graph
-from app.schemas import AI_DISCLAIMER, GapScholarResult, ParsedPaper
-from app.services.llm import get_active_model_status, set_model_status
+from app.schemas import AI_DISCLAIMER, ExecutionAccounting, GapScholarResult, ParsedPaper
+from app.services.llm import get_active_model_status, set_model_status, configuration_error
+from starlette.concurrency import run_in_threadpool
 from app.services.logger import RunLogger, register_logger, unregister_logger
 from app.services.markdown_export import build_markdown_report
 from app.services.pdf_loader import (
@@ -48,6 +54,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# A private pilot shares one quota. Require an explicit decision before public access.
+@app.middleware("http")
+async def pilot_access(request, call_next):
+    if request.url.path == "/api/health":
+        return await call_next(request)
+    password = os.getenv("GAPSCHOLAR_PASSWORD")
+    if password:
+        token = base64.b64encode(f"scholar:{password}".encode()).decode()
+        if not secrets.compare_digest(request.headers.get("authorization", "").encode(), f"Basic {token}".encode()):
+            return PlainTextResponse("Private pilot", 401, headers={"WWW-Authenticate": 'Basic realm="GapScholar"'})
+    elif (os.getenv("PORT") or os.getenv("SPACE_ID") or os.getenv("RAILWAY_ENVIRONMENT")) and os.getenv("ALLOW_PUBLIC_DEMO") != "true":
+        return PlainTextResponse("Set GAPSCHOLAR_PASSWORD in the server environment.", 503)
+    return await call_next(request)
+
+
 # Lightweight in-memory store for Markdown downloads during the server session (no DB)
 _REPORT_STORE: dict[str, str] = {}
 _REPORT_LOCK = threading.Lock()
@@ -62,7 +83,7 @@ async def _load_paper(
     url: Optional[str],
 ) -> ParsedPaper:
     if file is not None and file.filename:
-        raw = await file.read()
+        raw = await file.read(settings.max_pdf_bytes + 1)
         if len(raw) > settings.max_pdf_bytes:
             raise HTTPException(
                 status_code=413,
@@ -75,7 +96,7 @@ async def _load_paper(
 
     if url and url.strip():
         try:
-            raw, final_url = fetch_pdf_bytes_from_url(url.strip())
+            raw, final_url = await run_in_threadpool(fetch_pdf_bytes_from_url, url.strip())
             return parse_pdf_bytes(raw, source=final_url)
         except PDFValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -89,18 +110,10 @@ def _node_status_message(node_name: str, update: dict) -> str:
         if ro:
             return f"Extracted {ro.verified_quotes} verified facts ({ro.unverified_quotes_dropped} unverified dropped)."
         return "Reading paper and verifying quotes..."
-    if node_name == "planner":
-        lenses = update.get("lenses", [])
-        return f"Selected {len(lenses)} review lenses: " + ", ".join(l.name for l in lenses)
-    if node_name == "citation_scout":
-        cs = update.get("citation_scout")
-        if cs:
-            return f"Found {len(cs.related_papers)} related and {len(cs.citing_papers)} citing papers."
-        return "Searching academic citation APIs..."
     if node_name == "critic":
         c = len(update.get("candidate_gaps", []))
         r = len(update.get("rejected_gaps", []))
-        return f"Critic finished: {c} verified gap(s), {r} rejected at quote check."
+        return f"Critic finished: {c} quote-backed proposal(s), {r} rejected at quote check."
     if node_name == "defender":
         s = len(update.get("defended_gaps", []))
         rev = len(update.get("gaps_to_revise", []))
@@ -112,23 +125,21 @@ def _node_status_message(node_name: str, update: dict) -> str:
         n = len(update.get("novelty_gaps", []))
         rej = len(update.get("rejected_gaps", []))
         return f"Novelty checked {n} surviving gap(s); {rej} rejected as likely solved."
-    if node_name == "ranker":
-        top = len(update.get("final_gaps", []))
-        return f"Ranked top {top} verified research gap(s)."
     return f"Completed {node_name}."
 
 
 @app.get("/api/health")
 def health():
     s = get_settings()
+    error = configuration_error()
     live = get_active_model_status()
     return {
         "status": "ok",
         "provider": live["provider"],
         "model": live["model"],
-        "model_state": live["state"],
-        "groq_key_configured": s.active_api_key_configured,
-        "api_key_configured": s.active_api_key_configured,
+        "model_state": "error" if error else live["state"],
+        "model_ready": error is None,
+        "model_error": error,
         "max_pdf_mb": s.max_pdf_mb,
     }
 
@@ -137,27 +148,23 @@ def health():
 async def analyze_paper(
     file: Optional[UploadFile] = File(default=None),
     url: Optional[str] = Form(default=None),
+    research_question: Optional[str] = Form(default=None),
 ):
     """Stream live SSE updates as each LangGraph node executes, then emit final result."""
     paper = await _load_paper(file, url)
+    rq = (research_question or "").strip()
     s = get_settings()
 
-    if not s.active_api_key_configured:
-        key_name = "GEMINI_API_KEY" if s.active_provider == "gemini" else "GROQ_API_KEY"
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                f"{key_name} is not configured in .env for provider '{s.active_provider}'. "
-                "Add your API key to .env and restart the backend."
-            ),
-        )
+    error = configuration_error()
+    if error:
+        raise HTTPException(status_code=503, detail=error)
 
-    run_id = f"live-{uuid.uuid4().hex[:10]}"
+    run_id = f"live-{uuid.uuid4().hex}"
 
-    async def event_stream() -> AsyncIterator[str]:
+    def event_stream() -> Iterator[str]:
         run_logger = RunLogger(
             run_id,
-            metadata={"mode": "live", "source": paper.source, "title": paper.title, "num_pages": paper.num_pages},
+            metadata={"mode": "live", "source": paper.source, "title": paper.title, "num_pages": paper.num_pages, "research_question": rq},
         )
         register_logger(run_logger)
         set_model_status(provider=s.active_provider, model=s.active_model, state="running")
@@ -186,31 +193,14 @@ async def analyze_paper(
         }
         try:
             compiled = build_live_graph()
-            initial_state = {"run_id": run_id, "paper": paper}
+            initial_state = {"run_id": run_id, "paper": paper, "research_question": rq}
 
-            # subgraphs=True emits (namespace_tuple, {node_name: partial_state_dict})
-            # so the UI sees BOTH supervisors and every child agent live as it runs.
-            for namespace, chunk in compiled.stream(
-                initial_state,
-                stream_mode="updates",
-                subgraphs=True,
-            ):
-                if not isinstance(chunk, dict):
-                    continue
-                # Extract supervisor name from namespace tuple (e.g. ('analysis_supervisor:...',))
-                supervisor_name = ""
-                if namespace:
-                    supervisor_name = str(namespace[0]).split(":")[0]
-
+            for chunk in compiled.stream(initial_state, stream_mode="updates"):
                 for node_name, update in chunk.items():
                     if not isinstance(update, dict):
                         continue
-                    # Skip top-level duplicate subgraph completion events for state accumulation
-                    # (child nodes already streamed their individual updates above).
-                    if not namespace:
-                        continue
                     for k, v in update.items():
-                        if k in ("candidate_gaps", "defended_gaps", "rejected_gaps", "routing_trace", "warnings"):
+                        if k in ("rejected_gaps", "defended_gaps", "routing_trace", "warnings"):
                             accumulated[k].extend(v or [])
                         else:
                             accumulated[k] = v
@@ -235,13 +225,10 @@ async def analyze_paper(
                             )
                         continue
 
-                    if node_name in ("critics_done_node", "revision_done_node"):
-                        continue
-
                     yield _sse_event(
                         "agent_update",
                         {
-                            "supervisor": supervisor_name,
+                            "supervisor": "orchestrator",
                             "agent": node_name,
                             "status": "done",
                             "message": _node_status_message(node_name, update),
@@ -256,24 +243,79 @@ async def analyze_paper(
             live = get_active_model_status()
             set_model_status(provider=live["provider"], model=live["model"], state="ready")
             reader_out = accumulated.get("reader_output")
+            models_used: dict[str, list[str]] = {}
+            for entry in run_logger.entries:
+                if entry.model:
+                    label = f"{entry.provider}:{entry.model}" if entry.provider else entry.model
+                    models_used.setdefault(entry.agent, [])
+                    if label not in models_used[entry.agent]:
+                        models_used[entry.agent].append(label)
+            all_real_models = list(dict.fromkeys(m for ms in models_used.values() for m in ms))
+            model_summary = ", ".join(all_real_models) if all_real_models else f"{live['provider']}:{live['model']}"
+            all_final = accumulated.get("final_gaps", [])
+            all_rejected = accumulated.get("rejected_gaps", [])
+            all_candidates = accumulated.get("candidate_gaps", [])
+            all_defended = accumulated.get("defended_gaps", [])
+            all_novelty = accumulated.get("novelty_gaps", [])
+            # Only findings with verified external novelty checks belong in top_gaps;
+            # paper-grounded items with unverified novelty ("not established by this search")
+            # stay visible in unverified_candidates rather than being ranked as novel.
+            recommendations = [
+                g for g in all_final
+                if g.paper_grounded
+                and g.novelty_status != "not checked"
+                and g.literature_verified
+                and g.finding_kind in (
+                    "research_opportunity",
+                    "partially_addressed_opportunity",
+                )
+            ]
+            rec_ids = {g.gap_id for g in recommendations}
+            unverified_cands = [g for g in all_final if g.gap_id not in rec_ids]
+            stage_errors = [
+                f"{e.agent}: {e.error[:140]}" for e in run_logger.entries if e.error
+            ]
+            # Deduplicate defended by gap_id (revision pass may append)
+            unique_def_ids = {d.gap.gap_id for d in all_defended}
+            unique_cand_ids = {g.gap_id for g in all_candidates}
+            unique_rej_ids = {r.gap_id for r in all_rejected}
+            unique_final_ids = {g.gap_id for g in all_final}
+            resolved_ids = unique_final_ids | unique_rej_ids
+            lost_to_errors = len(unique_cand_ids - resolved_ids)
+            if lost_to_errors:
+                stage_errors.append("Some candidates have no final decision.")
+            accounting = ExecutionAccounting(
+                candidates_generated=len(unique_cand_ids | unique_rej_ids),
+                candidates_investigated=len(unique_def_ids | {r.gap_id for r in all_rejected if r.stage == "defender"}),
+                candidates_verified=sum(g.literature_verified and g.novelty_status != "not checked" and g.defender_action != "not checked" for g in all_novelty),
+                candidates_accepted=len(recommendations),
+                candidates_rejected=len(all_rejected),
+                candidates_unresolved=len(unverified_cands),
+                candidates_lost_to_errors=lost_to_errors,
+                stage_errors=stage_errors,
+            )
             result = GapScholarResult(
                 run_id=run_id,
                 mode="live",
                 paper_title=(reader_out.title if reader_out and reader_out.title else paper.title),
                 paper_source=paper.source,
                 num_pages=paper.num_pages,
+                research_question=rq,
                 summary=(reader_out.summary if reader_out else ""),
                 disclaimer=AI_DISCLAIMER,
                 reader=reader_out,
                 lenses=accumulated.get("lenses", []),
                 citation_scout=accumulated.get("citation_scout"),
-                top_gaps=accumulated.get("final_gaps", []),
-                rejected_gaps=accumulated.get("rejected_gaps", []),
+                top_gaps=[g.model_copy(update={"rank": i}) for i, g in enumerate(recommendations, 1)],
+                unverified_candidates=unverified_cands,
+                rejected_gaps=all_rejected,
+                accounting=accounting,
                 routing_trace=accumulated.get("routing_trace", []),
                 warnings=list(dict.fromkeys(accumulated.get("warnings", []))),
                 total_tokens=run_logger.total_tokens,
                 elapsed_ms=run_logger.elapsed_ms,
-                model=f"{live['provider']}:{live['model']}",
+                model=model_summary,
+                models_used=models_used,
                 agent_logs_path=str(run_logger.path),
             )
             result.markdown_report = build_markdown_report(result)
@@ -319,15 +361,14 @@ async def baseline_paper(
 ):
     """Run the single-prompt baseline comparison on the same paper."""
     paper = await _load_paper(file, url)
-    s = get_settings()
-    if not s.active_api_key_configured:
-        key_name = "GEMINI_API_KEY" if s.active_provider == "gemini" else "GROQ_API_KEY"
-        raise HTTPException(
-            status_code=503,
-            detail=f"{key_name} is not configured in .env for provider '{s.active_provider}'.",
-        )
+    error = configuration_error(baseline=True)
+    if error:
+        raise HTTPException(status_code=503, detail=error)
 
-    result = run_baseline(paper)
+    try:
+        result = await run_in_threadpool(run_baseline, paper)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     with _REPORT_LOCK:
         _REPORT_STORE[result.run_id] = result.markdown_report
     return result
@@ -355,3 +396,9 @@ def download_markdown_report(run_id: str):
         media_type="text/markdown; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="gapscholar-{run_id}.md"'},
     )
+
+
+# Register the built frontend last so API endpoints take precedence.
+_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+if _dist.is_dir():
+    app.mount("/", StaticFiles(directory=_dist, html=True), name="frontend")

@@ -68,8 +68,8 @@ def test_quote_verification_rules():
     assert ok_fake is False
 
     # Novelty label sanitizer forbids "proven novel"
-    assert sanitize_novelty_label("proven novel") == "no match found"
-    assert sanitize_novelty_label("definitely novel") == "no match found"
+    assert sanitize_novelty_label("proven novel") == "not found in searched sources"
+    assert sanitize_novelty_label("definitely novel") == "not found in searched sources"
 
 
 def test_smart_paper_excerpt_keeps_intro_and_limitations():
@@ -89,7 +89,7 @@ def test_smart_paper_excerpt_keeps_intro_and_limitations():
     assert "omitted to fit token limit" in excerpt
 
 
-def test_stub_graph_runs_parallel_and_revision_loop():
+def test_single_parent_and_four_specialists_with_revision():
     paper = _sample_paper()
     run_id = "test-stub-run"
     run_logger = RunLogger(run_id, metadata={"mode": "stub"})
@@ -100,13 +100,12 @@ def test_stub_graph_runs_parallel_and_revision_loop():
     finally:
         unregister_logger(run_id)
 
-    # All 3 lenses planned
-    assert len(final_state["lenses"]) == 3
-    # Final ranked gaps returned (top 3 in stub)
-    assert len(final_state["final_gaps"]) == 3
-
-    # Verify the first lens ('eval_validity') bounced back to critic ONCE
-    eval_gap = next(g for g in final_state["final_gaps"] if g.gap_id == "eval_validity-g1")
+    assert {r.supervisor for r in final_state["routing_trace"]} == {
+        "orchestrator"
+    }
+    assert set(app.nodes) - {"__start__"} == {"orchestrator", "reader", "critic", "defender", "novelty_checker"}
+    assert len(final_state["final_gaps"]) == 1
+    eval_gap = next(g for g in final_state["final_gaps"] if g.gap_id == "review-g1")
     assert eval_gap.revision_count == 1
     assert "(revised)" in eval_gap.title
 
@@ -115,15 +114,22 @@ def test_stub_graph_runs_parallel_and_revision_loop():
         assert all(ev.verified for ev in gap.evidence)
         assert gap.novelty_status != "proven novel"
 
-    # Log file written with all agent steps (including 2 defender passes & 4 critic runs)
+    # Log file written with all agent steps (including 2 defender passes & 2 critic runs)
     log_path = run_logger.path
     assert log_path.exists()
     data = json.loads(log_path.read_text(encoding="utf-8"))
     agent_names = [a["agent"] for a in data["agents"]]
-    assert agent_names.count("critic") == 4  # 3 initial + 1 revision
+    assert agent_names.count("critic") == 2  # discovery + revision
     assert agent_names.count("defender") == 2  # initial + after revision
     assert "reader" in agent_names
-    assert "planner" in agent_names
-    assert "citation_scout" in agent_names
-    assert "novelty_checker" in agent_names
-    assert "ranker" in agent_names
+    assert set(agent_names) == {"orchestrator", "reader", "critic", "defender", "novelty_checker"}
+
+
+def test_reader_preserves_long_page_and_late_evidence():
+    from app.agents.reader import _reader_chunks
+    paper = _sample_paper()
+    paper.pages[0].text = "x" * 2000 + "late evidence"
+    chunks = _reader_chunks(paper, 100)
+    assert len(chunks) > 6 and all(len(chunk) <= 100 for chunk in chunks)
+    assert "late evidence" in "".join(chunks)
+    assert "".join(chunks).count("x") >= 2000

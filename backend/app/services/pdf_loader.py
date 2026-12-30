@@ -19,6 +19,7 @@ from typing import Optional
 from urllib.parse import urljoin, urlparse
 
 import pymupdf as fitz  # PyMuPDF
+import ssl
 import httpx
 
 from app.config import get_settings
@@ -135,7 +136,7 @@ def fetch_pdf_bytes_from_url(
     current_url = normalize_pdf_url(raw_url)
     headers = {"User-Agent": USER_AGENT, "Accept": "application/pdf,*/*;q=0.8"}
 
-    with httpx.Client(follow_redirects=False, timeout=timeout_seconds) as client:
+    with httpx.Client(verify=ssl.create_default_context(), follow_redirects=False, timeout=timeout_seconds) as client:
         for _ in range(MAX_REDIRECTS + 1):
             assert_public_url(current_url)
 
@@ -244,6 +245,57 @@ def detect_sections(pages: list[PaperPage]) -> list[PaperSection]:
     return sections
 
 
+_BOILERPLATE_TITLE_RE = re.compile(
+    r"(?:provided proper attribution|grants permission|copyright|all rights reserved|"
+    r"preprint|proceedings of|camera[- ]ready|published as a conference|arxiv:\d|"
+    r"permission to reproduce|creative commons|license|doi:|http://|https://)",
+    re.IGNORECASE,
+)
+
+
+def _extract_title_from_first_page(doc, pages: list[PaperPage], meta_title: str, source: str) -> str:
+    """Extract the real paper title using page-1 font size (fallback to clean metadata/lines)."""
+    cleaned_meta = (meta_title or "").strip()
+    if cleaned_meta and not _BOILERPLATE_TITLE_RE.search(cleaned_meta) and len(cleaned_meta) >= 6:
+        return cleaned_meta[:200]
+
+    # Prefer the largest-font text block on page 1 (handles permission headers cleanly)
+    try:
+        page_dict = doc.load_page(0).get_text("dict")
+        candidates: list[tuple[float, float, str]] = []
+        for block in page_dict.get("blocks", []):
+            if block.get("type") != 0:
+                continue
+            spans = [
+                sp
+                for ln in block.get("lines", [])
+                for sp in ln.get("spans", [])
+                if (sp.get("text") or "").strip()
+            ]
+            if not spans:
+                continue
+            max_size = max(float(sp.get("size", 0.0)) for sp in spans)
+            text = re.sub(r"\s+", " ", " ".join(sp.get("text", "").strip() for sp in spans)).strip()
+            if len(text) < 6 or len(text) > 220:
+                continue
+            if _BOILERPLATE_TITLE_RE.search(text):
+                continue
+            y0 = float((block.get("bbox") or [0, 0, 0, 0])[1])
+            candidates.append((max_size, -y0, text))
+        if candidates:
+            candidates.sort(reverse=True)
+            return candidates[0][2][:200]
+    except Exception:
+        pass
+
+    if pages:
+        for line in pages[0].text.split("\n"):
+            candidate = line.strip()
+            if len(candidate) >= 6 and not _BOILERPLATE_TITLE_RE.search(candidate):
+                return candidate[:200]
+    return Path(source).stem or "Untitled Paper"
+
+
 def parse_pdf_bytes(pdf_bytes: bytes, source: str = "uploaded.pdf") -> ParsedPaper:
     """Verify and parse PDF bytes into page-indexed text using PyMuPDF."""
     settings = get_settings()
@@ -269,16 +321,7 @@ def parse_pdf_bytes(pdf_bytes: bytes, source: str = "uploaded.pdf") -> ParsedPap
             pages.append(PaperPage(page=idx + 1, text=cleaned))
 
         meta = doc.metadata or {}
-        title = (meta.get("title") or "").strip()
-        if not title and pages:
-            # Fallback: first non-empty line on page 1
-            for line in pages[0].text.split("\n"):
-                candidate = line.strip()
-                if len(candidate) >= 6:
-                    title = candidate[:200]
-                    break
-        if not title:
-            title = Path(source).stem or "Untitled Paper"
+        title = _extract_title_from_first_page(doc, pages, meta.get("title") or "", source)
 
         authors_raw = (meta.get("author") or "").strip()
         authors = [a.strip() for a in re.split(r"[,;]", authors_raw) if a.strip()] if authors_raw else []

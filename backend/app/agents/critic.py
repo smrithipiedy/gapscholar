@@ -1,10 +1,4 @@
-"""Agent 4: Critic — runs in parallel (one per lens via LangGraph Send).
-
-Also handles the optional ONE-TIME revision pass when Defender sends a weak-but-promising
-gap back with targeted feedback.
-Every quote is verified deterministically in Python code right after generation;
-gaps with ANY failed quote are immediately moved to `rejected_gaps`.
-"""
+"""One critic owns discovery and the bounded revision pass."""
 
 from __future__ import annotations
 
@@ -12,7 +6,6 @@ import json
 
 from langchain_core.prompts import ChatPromptTemplate
 
-from app.config import get_settings
 from app.schemas import (
     CandidateGap,
     CitationScoutOutput,
@@ -32,45 +25,40 @@ from app.services.llm import (
 )
 from app.services.logger import get_logger
 from app.services.pdf_loader import format_paper_with_pages
-from app.services.verifier import format_evidence_ledger, verify_evidence_list
+from app.services.verifier import (
+    format_component_io,
+    format_evidence_ledger,
+    verify_evidence_list,
+)
 
 CRITIC_PROMPT = ChatPromptTemplate.from_messages([
     (
         "system",
         (
-            "You are a specialist Critic agent in GapScholar reviewing a paper through ONE specific lens.\n"
+            "You are a specialist Critic agent in GapScholar reviewing the scope and evidence of a paper.\n"
             f"{DATA_SECURITY_RULE}\n\n"
-            "FIRST read the Evidence Ledger (experiments, table rows, with/without conditions, and "
-            "author claims paired with supporting experiments). THEN propose 1 to 2 concrete, high-impact "
-            "research gaps visible through your assigned lens. Returning 0 gaps is allowed if the lens "
-            "finds no well-supported gap.\n"
+            "Read the available paper excerpts, the Evidence Ledger, and each component's "
+            "REAL inputs and outputs. THEN propose up to 5 distinct concrete, high-impact research gaps visible through "
+            "your assigned lens. Returning 0 gaps is allowed if the lens finds no well-supported gap.\n"
+            "Support ALL paper types: experimental, theoretical, conceptual, architectural, and survey papers. "
+            "Experiments are NOT required to propose a valid candidate gap — for non-experimental papers, focus on "
+            "unstated assumptions, unvalidated claims/proposals, missing evaluations, limitations, and future work.\n"
+            "Consider only applicable checks. Label engineering improvements explicitly in the title.\n"
+            "- Claims without a matching experiment ('none' or 'partial' support in the ledger).\n"
+            "- Missing metrics (e.g., precision/recall/F1, calibration, error breakdown, or failure-mode metrics).\n"
+            "- Trivial baselines computed from dataset statistics (majority class, random, class-prior, mean/median, frequency, or un-ablated).\n"
+            "- Realistic input noise (typos, ambiguity, noisy labels, missing context, or distribution/corrupted input shifts).\n"
             "Strict evidence & analysis rules:\n"
-            "1. Prefer claims with 'none' or 'partial' experimental support, and missing baselines "
-            "(including trivial baselines computed from dataset statistics such as majority class, "
-            "random, class-prior, mean/median, frequency, or un-ablated).\n"
-            "2. For EVERY gap, explicitly fill:\n"
-            "   - `what_tested`: what the paper DID test (cite ledger/table/page).\n"
-            "   - `what_not_tested`: what the paper DID NOT test.\n"
-            "   - `evidence`: 1 to 2 EXACT verbatim quotes copied character-for-character from the paper.\n"
-            "3. The quote MUST directly support the gap's claim — NEVER use introductory motivation\n"
-            "   statements or unrelated context as proof of missing experiments.\n"
+            "1. For EVERY gap, explicitly fill `what_tested`, `what_not_tested`, and `evidence` (1 to 2 EXACT verbatim quotes copied character-for-character).\n"
+            "2. Check each component's REAL inputs and outputs. NEVER propose an experiment that changes or ablates an input, feature, or step the method never uses.\n"
+            "3. The quote MUST directly support the gap's claim — NEVER use abstract/intro motivation statements as proof of missing experiments.\n"
             "4. Never state facts, numbers, datasets, or conditions that the paper does not give.\n"
             "5. Set `page` to the exact 1-indexed `[Page N]` where the quote appears.\n"
-            "6. A Python verifier checks every quote; fabricated or wrong-page quotes will REJECT the gap.\n"
-            "7. Treat author-acknowledged limitations/future work as CANDIDATE directions, NOT automatic gaps.\n"
-            "   Set `origin='author_acknowledged'` if directly stated by authors, else `'discovered'`.\n"
-            "8. Set `capability_type`: `'untested'` if simply not evaluated yet, `'missing'` if demonstrably absent,\n"
-            "   `'methodological'`, or `'evaluation'`.\n"
-            "9. Distinguish evaluation dimensions precisely: cross-LLM/backbone generalization ≠ cross-benchmark\n"
-            "   generalization ≠ cross-domain generalization. Do not claim an evaluation is absent when a narrower\n"
-            "   related experiment (ablation, correlation, human eval, case study, error analysis) exists.\n"
-            "10. For ranking/prioritization modules: distinguish deterministic scoring formulas from upstream LLM\n"
-            "    variability and propose controlled experiments isolating each source — do not repeat existing\n"
-            "    correlation or ablation studies.\n"
-            "11. For iterative/rebuttal/refinement modules: distinguish overall effectiveness from category-wise\n"
-            "    error-correction effectiveness; inspect existing ablations, retention stats, and error analyses.\n"
-            "12. In `related_paper_ids`, you may ONLY use `paper_id` strings copied verbatim from <external_papers>.\n"
-            "13. Propose a concrete, testable `suggested_experiment` that does not duplicate existing experiments."
+            "6. Treat author-acknowledged limitations/future work as CANDIDATE directions, NOT automatic gaps. Set `origin='author_acknowledged'` if directly stated by authors, else `'discovered'`.\n"
+            "7. Set `capability_type`: `'untested'`, `'missing'`, `'methodological'`, or `'evaluation'`.\n"
+            "8. Distinguish evaluation dimensions precisely: cross-LLM/backbone ≠ cross-benchmark ≠ cross-domain generalization.\n"
+            "9. In `related_paper_ids`, ONLY use `paper_id` strings copied verbatim from <external_papers>.\n"
+            "10. Propose a concrete, testable `suggested_experiment` that does not duplicate existing experiments."
         ),
     ),
     (
@@ -78,8 +66,11 @@ CRITIC_PROMPT = ChatPromptTemplate.from_messages([
         (
             "Assigned Lens: {lens_name} ({lens_id})\n"
             "Focus: {lens_description}\n"
-            "Questions to investigate: {lens_questions}\n\n"
+            "Questions to investigate: {lens_questions}\n"
+            "Research Question / User Focus: {research_question}\n\n"
             "Paper summary: {summary}\n\n"
+            "COMPONENT REAL INPUTS & OUTPUTS:\n"
+            "{component_io}\n\n"
             "EVIDENCE LEDGER & CLAIM SUPPORT (READ THIS FIRST):\n"
             "{evidence_ledger}\n\n"
             "Existing experiments, ablations & evaluations (DO NOT claim these are missing):\n"
@@ -87,7 +78,7 @@ CRITIC_PROMPT = ChatPromptTemplate.from_messages([
             "Author-acknowledged limitations & future work (candidate directions ONLY — do not accept blindly):\n"
             "{author_limitations}\n\n"
             "External papers (ONLY cite IDs from this list):\n{external_papers}\n\n"
-            "Paper text with page markers:\n{paper_data}"
+            "Full paper text with ALL tables and page markers:\n{paper_data}"
         ),
     ),
 ])
@@ -96,11 +87,13 @@ CRITIC_REVISE_PROMPT = ChatPromptTemplate.from_messages([
     (
         "system",
         (
-            "You are a specialist Critic agent revising ONE gap after Defender feedback.\n"
+            "You are a specialist Critic agent revising ONE gap after feedback (either Defender narrowing "
+            "or a failed quote verification).\n"
             f"{DATA_SECURITY_RULE}\n\n"
-            "Return EXACTLY 1 revised gap narrowed to what remains unanswered, explicitly setting "
-            "`what_tested` and `what_not_tested`. Never state facts the paper does not give. "
-            "Use exact verbatim quotes with exact 1-indexed `[Page N]` numbers — Python code will verify them.\n"
+            "Return EXACTLY 1 revised gap addressing the feedback, explicitly setting `what_tested` and "
+            "`what_not_tested`. Check component inputs/outputs so the experiment never changes something the "
+            "method never uses. Never state facts the paper does not give. Copy EXACT verbatim quotes with "
+            "exact 1-indexed `[Page N]` numbers — Python code searches all pages and verifies them.\n"
             "In `related_paper_ids`, ONLY use IDs copied from <external_papers>."
         ),
     ),
@@ -109,10 +102,11 @@ CRITIC_REVISE_PROMPT = ChatPromptTemplate.from_messages([
         (
             "Assigned Lens: {lens_name}\n"
             "Previous Gap Draft:\n{previous_gap}\n\n"
-            "Defender Feedback to address:\n{defender_feedback}\n\n"
+            "Feedback to address:\n{defender_feedback}\n\n"
+            "COMPONENT REAL INPUTS & OUTPUTS:\n{component_io}\n\n"
             "EVIDENCE LEDGER & CLAIM SUPPORT:\n{evidence_ledger}\n\n"
             "External papers:\n{external_papers}\n\n"
-            "Paper text with page markers:\n{paper_data}"
+            "Full paper text with ALL tables and page markers:\n{paper_data}"
         ),
     ),
 ])
@@ -156,6 +150,7 @@ def run_critic(state: dict, *, llm=None) -> dict:
 
     paper_text = format_paper_with_pages(paper, max_chars=get_effective_max_chars("agent"))
     ledger_text = format_evidence_ledger(reader)
+    comp_io_text = format_component_io(reader)
     ext_text, valid_ids = _format_external_pool(scout)
 
     if revision_gap is not None:
@@ -176,12 +171,14 @@ def run_critic(state: dict, *, llm=None) -> dict:
                     indent=2,
                 ),
                 "defender_feedback": revision_gap.defender_feedback,
+                "component_io": wrap_paper_data(comp_io_text),
                 "evidence_ledger": wrap_paper_data(ledger_text),
                 "external_papers": wrap_external_papers(ext_text),
                 "paper_data": wrap_paper_data(paper_text),
             },
             temperature=0.25,
             llm=llm,
+            agent_name="critic",
         )
     else:
         parsed, telemetry = invoke_structured(
@@ -191,8 +188,10 @@ def run_critic(state: dict, *, llm=None) -> dict:
                 "lens_name": lens.name,
                 "lens_id": lens.id,
                 "lens_description": lens.description,
-                "lens_questions": "; ".join(lens.questions),
+                "lens_questions": wrap_paper_data("; ".join(lens.questions)),
+                "research_question": (state.get("research_question") or "").strip() or "(General paper review)",
                 "summary": reader.summary,
+                "component_io": wrap_paper_data(comp_io_text),
                 "evidence_ledger": wrap_paper_data(ledger_text),
                 "existing_experiments": _format_existing_experiments(reader),
                 "author_limitations": _format_author_limitations(reader),
@@ -201,18 +200,22 @@ def run_critic(state: dict, *, llm=None) -> dict:
             },
             temperature=0.3,
             llm=llm,
+            agent_name="critic",
         )
 
     accepted: list[CandidateGap] = []
+    quote_retry_queue: list[CandidateGap] = []
     rejected: list[RejectedGap] = []
 
-    drafts = parsed.gaps[:1] if revision_gap is not None else parsed.gaps[:2]
+    drafts = parsed.gaps[:1] if revision_gap is not None else parsed.gaps[:5]
     for idx, draft in enumerate(drafts, start=1):
         # Enforce citation allowlist: keep ONLY IDs returned by our APIs
         safe_related_ids = [pid for pid in draft.related_paper_ids if pid in valid_ids]
 
-        # Deterministic code verification of EVERY quote on its cited page
-        verified_ev, all_ok, fail_reason = verify_evidence_list(paper, draft.evidence)
+        # Search all pages: if found elsewhere, auto-correct the page number.
+        verified_ev, all_ok, fail_reason = verify_evidence_list(
+            paper, draft.evidence, auto_correct_page=True
+        )
 
         gap_id = revision_gap.gap_id if revision_gap is not None else f"{lens.id}-g{idx}"
         rev_count = (revision_gap.revision_count + 1) if revision_gap is not None else 0
@@ -222,39 +225,52 @@ def run_critic(state: dict, *, llm=None) -> dict:
             else []
         )
 
+        candidate = CandidateGap(
+            gap_id=gap_id,
+            lens_id=lens.id,
+            lens_name=lens.name,
+            title=draft.title,
+            problem=draft.problem,
+            what_tested=draft.what_tested,
+            what_not_tested=draft.what_not_tested,
+            evidence=verified_ev,
+            suggested_experiment=draft.suggested_experiment,
+            preliminary_feasibility=draft.preliminary_feasibility,
+            related_paper_ids=safe_related_ids,
+            origin=draft.origin,
+            capability_type=draft.capability_type,
+            is_hypothesis=draft.is_hypothesis,
+            revision_count=rev_count,
+            revision_history=rev_hist,
+        )
+
         if not all_ok:
-            rejected.append(
-                RejectedGap(
-                    gap_id=gap_id,
-                    lens_name=lens.name,
-                    title=draft.title,
-                    stage="quote_verification",
-                    reason=f"Quote verification failed: {fail_reason}",
-                    evidence=verified_ev,
+            # If quote not found anywhere on pass 0, queue for 1-time supervisor retry back to Critic.
+            if revision_gap is None and state.get("enable_quote_retry", False):
+                quote_retry_queue.append(
+                    candidate.model_copy(
+                        update={
+                            "defender_feedback": (
+                                f"Quote verification failed ({fail_reason}). Replace with an exact verbatim "
+                                "quote copied character-for-character from the paper and the correct 1-indexed page."
+                            )
+                        }
+                    )
                 )
-            )
+            else:
+                rejected.append(
+                    RejectedGap(
+                        gap_id=gap_id,
+                        lens_name=lens.name,
+                        title=draft.title,
+                        stage="quote_verification",
+                        reason=f"Quote verification failed: {fail_reason}",
+                        evidence=verified_ev,
+                    )
+                )
             continue
 
-        accepted.append(
-            CandidateGap(
-                gap_id=gap_id,
-                lens_id=lens.id,
-                lens_name=lens.name,
-                title=draft.title,
-                problem=draft.problem,
-                what_tested=draft.what_tested,
-                what_not_tested=draft.what_not_tested,
-                evidence=verified_ev,
-                suggested_experiment=draft.suggested_experiment,
-                preliminary_feasibility=draft.preliminary_feasibility,
-                related_paper_ids=safe_related_ids,
-                origin=draft.origin,
-                capability_type=draft.capability_type,
-                is_hypothesis=draft.is_hypothesis,
-                revision_count=rev_count,
-                revision_history=rev_hist,
-            )
-        )
+        accepted.append(candidate)
 
     logger = get_logger(state.get("run_id", ""))
     if logger:
@@ -269,8 +285,12 @@ def run_critic(state: dict, *, llm=None) -> dict:
             },
             output_data={
                 "accepted": [g.gap_id for g in accepted],
+                "quote_retry": [g.gap_id for g in quote_retry_queue],
                 "rejected": [{"gap_id": r.gap_id, "reason": r.reason} for r in rejected],
             },
         )
 
-    return {"candidate_gaps": accepted, "rejected_gaps": rejected}
+    out = {"candidate_gaps": accepted, "rejected_gaps": rejected}
+    if quote_retry_queue:
+        out["quote_retry_gaps"] = quote_retry_queue
+    return out

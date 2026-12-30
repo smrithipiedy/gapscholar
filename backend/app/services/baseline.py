@@ -18,10 +18,10 @@ BASELINE_PROMPT = ChatPromptTemplate.from_messages([
     (
         "system",
         (
-            "You are a research reviewer. Read the paper and list up to 5 concrete research gaps.\n"
+            "You are a research reviewer. Read the paper and identify zero to five concrete research gaps, flaws or improvements. Exclude issues already addressed in the supplied text. Do not infer novelty or invent evidence.\n"
             f"{DATA_SECURITY_RULE}\n\n"
             "For each gap, provide a title, problem description, one exact verbatim quote with "
-            "1-indexed page number if possible, a suggested experiment, and confidence (low/medium/high)."
+            "its exact 1-indexed page number, a suggested experiment, and confidence (low/medium/high)."
         ),
     ),
     (
@@ -55,6 +55,7 @@ def run_baseline(paper: ParsedPaper, *, run_id: str | None = None, llm=None) -> 
         variables={"title": paper.title, "paper_data": wrap_paper_data(paper_text)},
         temperature=0.25,
         llm=llm,
+        agent_name="baseline",
     )
 
     gaps: list[BaselineGapResult] = []
@@ -64,8 +65,9 @@ def run_baseline(paper: ParsedPaper, *, run_id: str | None = None, llm=None) -> 
         q_note = ""
         if g.evidence_quote and g.evidence_page:
             q_ok, q_note = verify_quote_on_page(paper, g.evidence_page, g.evidence_quote)
-            if q_ok:
-                verified_count += 1
+        if not q_ok:
+            continue
+        verified_count += 1
         gaps.append(
             BaselineGapResult(
                 title=g.title,
@@ -95,6 +97,7 @@ def run_baseline(paper: ParsedPaper, *, run_id: str | None = None, llm=None) -> 
         summary=parsed.summary,
         gaps=gaps,
         verified_quote_count=verified_count,
+        excluded_count=len(parsed.gaps) - verified_count,
         total_tokens=telemetry["total_tokens"],
         elapsed_ms=telemetry["elapsed_ms"],
         model=telemetry.get("model") or settings.active_model,

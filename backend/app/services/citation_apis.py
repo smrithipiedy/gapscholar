@@ -18,10 +18,12 @@ import re
 import threading
 import time
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote_plus
 
+import ssl
 import httpx
 
 from app.config import get_settings
@@ -69,18 +71,11 @@ def _s2_in_cooldown() -> bool:
         return time.monotonic() < _S2_COOLDOWN_UNTIL
 
 
-def _trip_s2_cooldown() -> None:
+def _trip_s2_cooldown(retry_after: str = "") -> None:
     global _S2_COOLDOWN_UNTIL
     with _S2_LOCK:
-        _S2_COOLDOWN_UNTIL = time.monotonic() + _S2_COOLDOWN_SECONDS
-
-
-def _clean_optional_key(value: str) -> str:
-    """Return stripped API key, or empty string if unset or a placeholder."""
-    key = (value or "").strip()
-    if not key or key.lower().startswith("your_"):
-        return ""
-    return key
+        seconds = float(retry_after) if retry_after.isdigit() else _S2_COOLDOWN_SECONDS
+        _S2_COOLDOWN_UNTIL = max(_S2_COOLDOWN_UNTIL, time.monotonic() + max(1, seconds))
 
 
 def _cache_path(key: str) -> Path:
@@ -123,12 +118,20 @@ def _request_with_backoff(
     last_exc: Optional[Exception] = None
     req_headers = {"User-Agent": USER_AGENT, **(headers or {})}
 
-    with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+    with httpx.Client(verify=ssl.create_default_context(), timeout=timeout, follow_redirects=not bool(headers and "x-api-key" in headers)) as client:
         for attempt in range(max_retries + 1):
             # Enforce global 1 req/sec across all agents, threads, and retries
+            scholar = url.startswith("https://api.semanticscholar.org/")
+            if scholar and _s2_in_cooldown():
+                raise RuntimeError("Semantic Scholar in 429 cooldown")
             _GLOBAL_RATE_LIMITER.wait()
             try:
                 resp = client.get(url, params=params, headers=req_headers)
+                if scholar and resp.status_code == 429:
+                    retry = resp.headers.get("retry-after", "")
+                    if attempt == max_retries or not retry.isdigit() or int(retry) > 8:
+                        _trip_s2_cooldown(retry)
+                        raise RuntimeError("Semantic Scholar rate limited (429)")
                 if resp.status_code == 429 or resp.status_code >= 500:
                     if attempt == max_retries:
                         resp.raise_for_status()
@@ -156,31 +159,64 @@ def _request_with_backoff(
 # Semantic Scholar
 # ---------------------------------------------------------------------------
 
+def _scholar_headers():
+    key = get_settings().semantic_scholar_api_key.get_secret_value().strip()
+    return {"x-api-key": key} if key and not key.lower().startswith("your_") else {}
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_s2_paper(item: dict[str, Any], relation: str, *, retrieved_at: str = "") -> Optional[ExternalPaper]:
+    title = (item.get("title") or "").strip()
+    s2_id = item.get("paperId") or ""
+    if not title or not s2_id:
+        return None
+    ext = item.get("externalIds") or {}
+    authors = [a.get("name", "").strip() for a in (item.get("authors") or []) if a.get("name")]
+    return ExternalPaper(
+        paper_id=f"s2:{s2_id}",
+        title=title,
+        authors=authors[:6],
+        year=item.get("year"),
+        published_date=str(item.get("publicationDate") or item.get("year") or ""),
+        venue=(item.get("venue") or "").strip(),
+        abstract=((item.get("abstract") or "").strip())[:700],
+        url=(item.get("url") or f"https://www.semanticscholar.org/paper/{s2_id}"),
+        doi=str(ext.get("DOI") or ""),
+        arxiv_id=str(ext.get("ArXiv") or ""),
+        citation_count=item.get("citationCount"),
+        relation=relation,  # type: ignore[arg-type]
+        source_api="semantic_scholar",
+        from_cache=False,
+        retrieved_at=retrieved_at or _now_iso(),
+    )
+
+
 def search_semantic_scholar(
     query: str,
     *,
     limit: int = 6,
     relation: str = "related",
+    bypass_cache: bool = False,
 ) -> list[ExternalPaper]:
     cache_key = f"s2:search:{limit}:{query.strip().lower()}"
-    cached = _read_cache(cache_key)
-    if cached is not None:
-        return [ExternalPaper(**p, relation=relation) if "relation" not in p else ExternalPaper(**{**p, "relation": relation}) for p in cached]
+    if not bypass_cache:
+        cached = _read_cache(cache_key)
+        if cached is not None:
+            return [ExternalPaper(**{**p, "relation": relation, "from_cache": True}) for p in cached]
 
     # Fast-fail when Semantic Scholar is already rate-limited so OpenAlex takes over immediately.
     if _s2_in_cooldown():
         raise RuntimeError("Semantic Scholar in 429 cooldown; using OpenAlex fallback.")
 
-    settings = get_settings()
-    headers = {}
-    s2_key = _clean_optional_key(settings.semantic_scholar_api_key)
-    if s2_key:
-        headers["x-api-key"] = s2_key
+    headers = _scholar_headers()
 
     params = {
         "query": query,
         "limit": limit,
-        "fields": "paperId,title,authors,year,venue,abstract,url,externalIds,citationCount",
+        "fields": "paperId,title,authors,year,publicationDate,venue,abstract,url,externalIds,citationCount",
     }
     try:
         resp = _request_with_backoff(
@@ -195,30 +231,7 @@ def search_semantic_scholar(
             _trip_s2_cooldown()
         raise
     items = resp.json().get("data") or []
-    papers: list[ExternalPaper] = []
-    for item in items:
-        title = (item.get("title") or "").strip()
-        s2_id = item.get("paperId") or ""
-        if not title or not s2_id:
-            continue
-        ext = item.get("externalIds") or {}
-        authors = [a.get("name", "").strip() for a in (item.get("authors") or []) if a.get("name")]
-        papers.append(
-            ExternalPaper(
-                paper_id=f"s2:{s2_id}",
-                title=title,
-                authors=authors[:6],
-                year=item.get("year"),
-                venue=(item.get("venue") or "").strip(),
-                abstract=((item.get("abstract") or "").strip())[:700],
-                url=(item.get("url") or f"https://www.semanticscholar.org/paper/{s2_id}"),
-                doi=str(ext.get("DOI") or ""),
-                arxiv_id=str(ext.get("ArXiv") or ""),
-                citation_count=item.get("citationCount"),
-                relation=relation,  # type: ignore[arg-type]
-                source_api="semantic_scholar",
-            )
-        )
+    papers = [p for item in items if (p := _parse_s2_paper(item, relation)) is not None]
     _write_cache(cache_key, [p.model_dump() for p in papers])
     return papers
 
@@ -232,11 +245,7 @@ def fetch_s2_citing_papers(s2_paper_id: str, limit: int = 6) -> list[ExternalPap
     if cached is not None:
         return [ExternalPaper(**{**p, "relation": "citing"}) for p in cached]
 
-    settings = get_settings()
-    headers = {}
-    s2_key = _clean_optional_key(settings.semantic_scholar_api_key)
-    if s2_key:
-        headers["x-api-key"] = s2_key
+    headers = _scholar_headers()
 
     params = {
         "limit": limit,
@@ -248,31 +257,7 @@ def fetch_s2_citing_papers(s2_paper_id: str, limit: int = 6) -> list[ExternalPap
         headers=headers,
     )
     rows = resp.json().get("data") or []
-    papers: list[ExternalPaper] = []
-    for row in rows:
-        item = row.get("citingPaper") or {}
-        title = (item.get("title") or "").strip()
-        cid = item.get("paperId") or ""
-        if not title or not cid:
-            continue
-        ext = item.get("externalIds") or {}
-        authors = [a.get("name", "").strip() for a in (item.get("authors") or []) if a.get("name")]
-        papers.append(
-            ExternalPaper(
-                paper_id=f"s2:{cid}",
-                title=title,
-                authors=authors[:6],
-                year=item.get("year"),
-                venue=(item.get("venue") or "").strip(),
-                abstract=((item.get("abstract") or "").strip())[:700],
-                url=(item.get("url") or f"https://www.semanticscholar.org/paper/{cid}"),
-                doi=str(ext.get("DOI") or ""),
-                arxiv_id=str(ext.get("ArXiv") or ""),
-                citation_count=item.get("citationCount"),
-                relation="citing",
-                source_api="semantic_scholar",
-            )
-        )
+    papers = [p for row in rows if (p := _parse_s2_paper(row.get("citingPaper") or {}, "citing")) is not None]
     _write_cache(cache_key, [p.model_dump() for p in papers])
     return papers
 
@@ -299,25 +284,21 @@ def search_openalex(
     *,
     limit: int = 6,
     relation: str = "related",
+    sort_by_recent: bool = False,
+    bypass_cache: bool = False,
 ) -> list[ExternalPaper]:
-    cache_key = f"openalex:search:{limit}:{query.strip().lower()}"
-    cached = _read_cache(cache_key)
-    if cached is not None:
-        return [ExternalPaper(**{**p, "relation": relation}) for p in cached]
+    sort_key = "publication_date:desc" if sort_by_recent else "relevance_score:desc"
+    cache_key = f"openalex:search:{limit}:{sort_key}:{query.strip().lower()}"
+    if not bypass_cache:
+        cached = _read_cache(cache_key)
+        if cached is not None:
+            return [ExternalPaper(**{**p, "relation": relation, "from_cache": True}) for p in cached]
 
-    settings = get_settings()
     params: dict[str, Any] = {
         "search": query,
         "per-page": limit,
-        "sort": "relevance_score:desc",
+        "sort": sort_key,
     }
-    oa_key = _clean_optional_key(settings.openalex_api_key)
-    if oa_key:
-        params["api_key"] = oa_key
-    elif settings.openalex_email.strip():
-        # Legacy parameter; OpenAlex no longer increases rate limits for mailto alone
-        params["mailto"] = settings.openalex_email.strip()
-
     resp = _request_with_backoff("https://api.openalex.org/works", params=params)
     items = resp.json().get("results") or []
     papers: list[ExternalPaper] = []
@@ -343,6 +324,7 @@ def search_openalex(
                 title=title,
                 authors=authors[:6],
                 year=item.get("publication_year"),
+                published_date=str(item.get("publication_date") or item.get("publication_year") or ""),
                 venue=(source_info.get("display_name") or "").strip(),
                 abstract=abstract,
                 url=landing_url,
@@ -350,6 +332,8 @@ def search_openalex(
                 citation_count=item.get("cited_by_count"),
                 relation=relation,  # type: ignore[arg-type]
                 source_api="openalex",
+                from_cache=False,
+                retrieved_at=_now_iso(),
             )
         )
     _write_cache(cache_key, [p.model_dump() for p in papers])
@@ -360,25 +344,38 @@ def search_openalex(
 # arXiv
 # ---------------------------------------------------------------------------
 
+def _format_arxiv_term(term: str) -> str:
+    """Expand hyphenated terms so arXiv matches both 'foo-bar' and 'foo bar'."""
+    if "-" in term:
+        spaced = term.replace("-", " ").strip()
+        if spaced and spaced != term:
+            return f'(all:"{spaced}" OR all:"{term}")'
+    return f'all:"{term}"'
+
+
 def search_arxiv(
     query: str,
     *,
     limit: int = 5,
     relation: str = "related",
+    sort_by_recent: bool = False,
+    bypass_cache: bool = False,
 ) -> list[ExternalPaper]:
     clean_q = re.sub(r"[^\w\s\-]", " ", query).strip()
     if not clean_q:
         return []
-    cache_key = f"arxiv:search:{limit}:{clean_q.lower()}"
-    cached = _read_cache(cache_key)
-    if cached is not None:
-        return [ExternalPaper(**{**p, "relation": relation}) for p in cached]
+    sort_by = "submittedDate" if sort_by_recent else "relevance"
+    cache_key = f"arxiv:and:v3:{limit}:{sort_by}:{clean_q.lower()}"
+    if not bypass_cache:
+        cached = _read_cache(cache_key)
+        if cached is not None:
+            return [ExternalPaper(**{**p, "relation": relation, "from_cache": True}) for p in cached]
 
     params = {
-        "search_query": f"all:{clean_q}",
+        "search_query": " AND ".join(_format_arxiv_term(term) for term in clean_q.split()[:5]),
         "start": 0,
         "max_results": limit,
-        "sortBy": "relevance",
+        "sortBy": sort_by,
         "sortOrder": "descending",
     }
     resp = _request_with_backoff("https://export.arxiv.org/api/query", params=params)
@@ -404,12 +401,15 @@ def search_arxiv(
                 title=title,
                 authors=authors[:6],
                 year=year,
+                published_date=published[:10] if published else (str(year) if year else ""),
                 venue="arXiv",
                 abstract=summary[:700],
                 url=f"https://arxiv.org/abs/{arxiv_id}",
                 arxiv_id=arxiv_id,
                 relation=relation,  # type: ignore[arg-type]
                 source_api="arxiv",
+                from_cache=False,
+                retrieved_at=_now_iso(),
             )
         )
     _write_cache(cache_key, [p.model_dump() for p in papers])
@@ -441,6 +441,8 @@ def search_academic_papers(
     limit_per_source: int = 5,
     relation: str = "related",
     include_arxiv: bool = True,
+    sort_by_recent: bool = False,
+    bypass_cache: bool = False,
 ) -> tuple[list[ExternalPaper], list[str], list[str]]:
     """Search Semantic Scholar, fall back to OpenAlex on error/empty, optionally add arXiv.
 
@@ -451,21 +453,29 @@ def search_academic_papers(
     warnings: list[str] = []
 
     s2_ok = False
-    try:
-        s2_papers = search_semantic_scholar(query, limit=limit_per_source, relation=relation)
-        if s2_papers:
-            papers.extend(s2_papers)
-            sources_used.append("semantic_scholar")
-            s2_ok = True
-        else:
-            warnings.append(f"Semantic Scholar returned 0 results for '{query}'.")
-    except Exception as exc:
-        warnings.append(f"Semantic Scholar failed ({exc}); falling back to OpenAlex.")
-
-    # Always use OpenAlex as fallback when Semantic Scholar failed or returned nothing
-    if not s2_ok:
+    if not sort_by_recent:
         try:
-            oa_papers = search_openalex(query, limit=limit_per_source, relation=relation)
+            s2_papers = search_semantic_scholar(query, limit=limit_per_source, relation=relation, bypass_cache=bypass_cache)
+            if s2_papers:
+                papers.extend(s2_papers)
+                sources_used.append("semantic_scholar")
+                s2_ok = True
+            else:
+                warnings.append(f"Semantic Scholar returned 0 results for '{query}'.")
+        except Exception as exc:
+            reason = "rate limited (429)" if "429" in str(exc) else "unavailable"
+            warnings.append(f"Semantic Scholar {reason}; falling back to OpenAlex.")
+
+    # Always use OpenAlex as fallback (or explicitly for recent-paper searches)
+    if not s2_ok or sort_by_recent:
+        try:
+            oa_papers = search_openalex(
+                query,
+                limit=limit_per_source,
+                relation=relation,
+                sort_by_recent=sort_by_recent,
+                bypass_cache=bypass_cache,
+            )
             if oa_papers:
                 papers.extend(oa_papers)
                 sources_used.append("openalex")
@@ -474,7 +484,13 @@ def search_academic_papers(
 
     if include_arxiv:
         try:
-            ax_papers = search_arxiv(query, limit=max(3, limit_per_source - 1), relation=relation)
+            ax_papers = search_arxiv(
+                query,
+                limit=max(3, limit_per_source - 1),
+                relation=relation,
+                sort_by_recent=sort_by_recent,
+                bypass_cache=bypass_cache,
+            )
             if ax_papers:
                 papers.extend(ax_papers)
                 sources_used.append("arxiv")

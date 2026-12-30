@@ -14,9 +14,18 @@ AI_DISCLAIMER = (
 )
 
 # Novelty labels: STRICTLY forbids "proven novel" anywhere in the system.
-NoveltyStatus = Literal["no match found", "partial overlap", "direct overlap", "likely solved", "not checked"]
+NoveltyStatus = Literal[
+    "already studied",
+    "partly studied",
+    "not found in searched sources",
+    "not checked",
+    "no match found",
+    "partial overlap",
+    "direct overlap",
+    "likely solved",
+]
 RetrievalCoverage = Literal["none", "limited", "adequate"]
-GapOrigin = Literal["author_acknowledged", "discovered"]
+GapOrigin = Literal["author_acknowledged", "discovered", "literature_followup"]
 CapabilityType = Literal["missing", "untested", "methodological", "evaluation"]
 GapClassification = Literal[
     "not_evaluated",
@@ -27,6 +36,13 @@ GapClassification = Literal[
 ]
 DefenderVerdict = Literal["survives", "revise", "rejected"]
 DefenderAction = Literal["reject", "narrow", "keep", "not checked"]
+FindingKind = Literal[
+    "paper_level_limitation",
+    "research_opportunity",
+    "partially_addressed_opportunity",
+    "novelty_unresolved",
+    "rejected",
+]
 ContradictionType = Literal[
     "none",
     "already_addressed",
@@ -104,6 +120,13 @@ class ClaimSupportEntry(BaseModel):
     page: int = Field(..., ge=1, description="1-indexed page number where the claim appears.")
 
 
+class ComponentIO(BaseModel):
+    component: str = Field(..., description="Module or component name in the proposed method.")
+    inputs: str = Field(default="", description="Actual inputs this component consumes.")
+    outputs: str = Field(default="", description="Actual outputs this component produces.")
+    page: int = Field(default=1, ge=1, description="1-indexed page number where defined.")
+
+
 class ReaderOutput(BaseModel):
     title: str = Field(default="", description="Paper title as written in the PDF.")
     summary: str = Field(..., description="2-3 sentence summary of the paper's goal and contribution.")
@@ -119,6 +142,10 @@ class ReaderOutput(BaseModel):
         default_factory=list,
         description="Complete experiment ledger including every table row and with/without condition.",
     )
+    component_io: list[ComponentIO] = Field(
+        default_factory=list,
+        description="Each component's real inputs and outputs as defined in the paper.",
+    )
     claim_support: list[ClaimSupportEntry] = Field(
         default_factory=list,
         description="Each author claim paired with the experiment supporting it, or 'none'.",
@@ -131,7 +158,7 @@ class ReaderOutput(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Planner Agent output
+# Orchestrator assignment
 # ---------------------------------------------------------------------------
 
 class ReviewLens(BaseModel):
@@ -140,15 +167,6 @@ class ReviewLens(BaseModel):
     description: str = Field(..., description="What weaknesses or blind spots this lens inspects.")
     rationale: str = Field(..., description="Why this lens matters specifically for this paper.")
     questions: list[str] = Field(default_factory=list, description="2-3 concrete questions for the critic.")
-
-
-class PlannerOutput(BaseModel):
-    lenses: list[ReviewLens] = Field(
-        ...,
-        min_length=3,
-        max_length=3,
-        description="Exactly 3 review lenses tailored to this paper.",
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +178,7 @@ class ExternalPaper(BaseModel):
     title: str
     authors: list[str] = Field(default_factory=list)
     year: Optional[int] = None
+    published_date: str = ""
     venue: str = ""
     abstract: str = ""
     url: str = ""
@@ -168,6 +187,9 @@ class ExternalPaper(BaseModel):
     citation_count: Optional[int] = None
     relation: Literal["related", "citing", "novelty_match"] = "related"
     source_api: PaperSourceAPI
+    from_cache: bool = False
+    retrieved_at: str = ""
+    excerpt: str = ""
 
 
 class CitationScoutOutput(BaseModel):
@@ -245,7 +267,7 @@ class CriticDraftGap(BaseModel):
 
 
 class CriticOutput(BaseModel):
-    gaps: list[CriticDraftGap] = Field(default_factory=list, max_length=3)
+    gaps: list[CriticDraftGap] = Field(default_factory=list, max_length=5)
 
 
 # ---------------------------------------------------------------------------
@@ -314,6 +336,22 @@ class DefenderLLMResult(BaseModel):
         default_factory=list,
         description="Any facts, numbers, datasets, or conditions asserted in the gap that the paper does not give.",
     )
+    changes_unused_input: bool = Field(
+        default=False,
+        description="True if the suggested experiment changes or ablates an input/feature/step the method never uses.",
+    )
+    unused_input_note: str = Field(
+        default="",
+        description="If changes_unused_input is True, explain which input/step the method never uses.",
+    )
+    attribution_supported: bool = Field(
+        default=True,
+        description="False if the gap's problem statement attributes a claim/result to the authors that the quote does NOT entail (e.g., turning a future-work plan into a claimed result).",
+    )
+    attribution_note: str = Field(
+        default="",
+        description="If attribution_supported is False, explain the mismatch between problem statement and quote.",
+    )
 
 
 class DefendedGap(BaseModel):
@@ -333,6 +371,12 @@ class DefendedGap(BaseModel):
     classification: GapClassification = "not_evaluated"
     partially_addresses: str = ""
     contradictory_evidence: list[EvidenceItem] = Field(default_factory=list)
+    finding_kind: FindingKind = "novelty_unresolved"
+    paper_grounded: bool = False
+    novelty_caveat: str = ""
+    broad_question_status: str = ""
+    remaining_test_scope: str = ""
+    source_evidence: list[SourceEvidenceEntry] = Field(default_factory=list)
 
 
 class DefenderBatchItem(DefenderLLMResult):
@@ -347,16 +391,50 @@ class DefenderBatchOutput(BaseModel):
 # Novelty Checker Agent output
 # ---------------------------------------------------------------------------
 
+class SourceEvidenceEntry(BaseModel):
+    paper_id: str = Field(..., description="Exact paper_id from <external_papers>.")
+    title: str = Field(default="", description="Paper title from <external_papers>.")
+    supports: str = Field(default="", description="What this retrieved source actually supports or covers.")
+    does_not_cover: str = Field(default="", description="What remains unresolved relative to the paper/proposed test.")
+
+
 class NoveltyLLMResult(BaseModel):
-    status: Literal["no match found", "partial overlap", "direct overlap", "likely solved"] = Field(
+    overlap_quote: str = Field(default="", description="Exact abstract passage supporting a complete overlap decision.")
+    broad_question_status: Literal[
+        "already studied",
+        "partly studied",
+        "not found in searched sources",
+        "not checked",
+    ] = Field(
+        default="not checked",
+        description="Status of the BROAD underlying question (separate from the narrow proposed test).",
+    )
+    remaining_test_scope: str = Field(
+        default="",
+        description="If related work covers part of the problem, state the narrower proposed test that remains open.",
+    )
+    source_evidence: list[SourceEvidenceEntry] = Field(
+        default_factory=list,
+        description="Per-source summary of what each relevant returned paper supports and does not cover.",
+    )
+    status: Literal[
+        "already studied",
+        "partly studied",
+        "not found in searched sources",
+        "not checked",
+        "no match found",
+        "partial overlap",
+        "direct overlap",
+        "likely solved",
+    ] = Field(
         ...,
         description=(
-            "Use 'no match found' when search results do not address this gap (NEVER claim 'proven novel'); "
-            "'partial overlap' when adjacent work covers part of the problem; "
-            "'direct overlap' or 'likely solved' when retrieved work directly addresses the gap."
+            "Use 'not found in searched sources' when relevant papers were checked and do not cover this gap "
+            "(NEVER claim 'proven novel'); 'partly studied' when related work covers part of it; "
+            "'already studied' when retrieved work directly studies/solves it; 'not checked' when no relevant work returned."
         ),
     )
-    rationale: str = Field(..., description="Brief explanation distinguishing direct overlap, partial overlap, and unrelated work.")
+    rationale: str = Field(..., description="Brief explanation citing ONLY retrieved paper IDs from <external_papers>.")
     closest_paper_ids: list[str] = Field(
         default_factory=list,
         description="Only paper_id strings from the retrieved candidate list that are actually relevant (not unrelated).",
@@ -369,10 +447,30 @@ class NoveltyLLMResult(BaseModel):
 
     @field_validator("status", mode="before")
     @classmethod
-    def forbid_proven_novel(cls, v: str) -> str:
-        if isinstance(v, str) and "proven" in v.lower():
-            return "no match found"
+    def normalize_novelty_status(cls, v: str) -> str:
+        if not isinstance(v, str):
+            return v
+        low = v.strip().lower()
+        if "proven" in low or low in ("no match found", "not found", "novel", "no match"):
+            return "not found in searched sources"
+        if low in ("likely solved", "direct overlap", "already solved"):
+            return "already studied"
+        if low in ("partial overlap", "partially studied"):
+            return "partly studied"
         return v
+
+
+class NoveltyRefineDecision(BaseModel):
+    """Tool-loop decision after reading retrieved abstracts: refine query once or finalize."""
+    needs_refine: bool = Field(
+        default=False,
+        description="True ONLY if the current abstracts are too sparse or ambiguous and one refined keyword query could clarify.",
+    )
+    refined_query: str = Field(
+        default="",
+        description="Short 3-5 keyword query to run if needs_refine=True (never the full title).",
+    )
+    reason: str = Field(default="", description="Brief rationale for refining or stopping.")
 
 
 class NoveltyCheckedGap(BaseModel):
@@ -386,12 +484,24 @@ class NoveltyCheckedGap(BaseModel):
     classification: GapClassification = "not_evaluated"
     partially_addresses: str = ""
     contradictory_evidence: list[EvidenceItem] = Field(default_factory=list)
+    finding_kind: FindingKind = "novelty_unresolved"
+    paper_grounded: bool = False
+    novelty_caveat: str = ""
+    broad_question_status: str = ""
+    remaining_test_scope: str = ""
+    source_evidence: list[SourceEvidenceEntry] = Field(default_factory=list)
     novelty_status: NoveltyStatus = "not checked"
     novelty_rationale: str = ""
     retrieval_coverage: RetrievalCoverage = "adequate"
     literature_verified: bool = True
     unrelated_count: int = 0
+    search_date: str = ""
+    searched_at: str = ""
+    freshness_status: str = "unknown"
+    sources_queried: list[str] = Field(default_factory=list)
+    partial_failures: list[str] = Field(default_factory=list)
     search_queries: list[str] = Field(default_factory=list)
+    tool_calls: list[dict] = Field(default_factory=list)
     closest_work: list[ExternalPaper] = Field(default_factory=list)
 
 
@@ -426,6 +536,7 @@ class RankerLLMOutput(BaseModel):
 
 
 class FinalGapCard(BaseModel):
+    ranking_complete: bool = True
     rank: int
     gap_id: str
     lens_name: str
@@ -442,6 +553,12 @@ class FinalGapCard(BaseModel):
     support_check_note: str = ""
     novelty_status: NoveltyStatus
     novelty_rationale: str = ""
+    search_date: str = ""
+    searched_at: str = ""
+    freshness_status: str = "unknown"
+    sources_queried: list[str] = Field(default_factory=list)
+    partial_failures: list[str] = Field(default_factory=list)
+    search_queries: list[str] = Field(default_factory=list)
     closest_work: list[ExternalPaper] = Field(default_factory=list)
     suggested_experiment: str
     confidence: ConfidenceLevel
@@ -460,6 +577,12 @@ class FinalGapCard(BaseModel):
     classification: GapClassification = "not_evaluated"
     partially_addresses: str = ""
     contradictory_evidence: list[EvidenceItem] = Field(default_factory=list)
+    finding_kind: FindingKind = "novelty_unresolved"
+    paper_grounded: bool = False
+    novelty_caveat: str = ""
+    broad_question_status: str = ""
+    remaining_test_scope: str = ""
+    source_evidence: list[SourceEvidenceEntry] = Field(default_factory=list)
 
 
 class RejectedGap(BaseModel):
@@ -507,6 +630,7 @@ class BaselineResult(BaseModel):
     num_pages: int
     summary: str
     gaps: list[BaselineGapResult] = Field(default_factory=list)
+    excluded_count: int = 0
     verified_quote_count: int = 0
     total_tokens: int = 0
     elapsed_ms: int = 0
@@ -541,11 +665,22 @@ class RoutingDecision(BaseModel):
 
 
 class RoutingTraceEntry(BaseModel):
-    supervisor: Literal["analysis_supervisor", "verification_supervisor"]
+    supervisor: Literal["orchestrator"]
     next_agent: str
     reason: str
     decided_by: Literal["rule", "llm", "fallback"] = "rule"
     step: int
+
+
+class ExecutionAccounting(BaseModel):
+    candidates_generated: int = 0
+    candidates_investigated: int = 0
+    candidates_verified: int = 0
+    candidates_accepted: int = 0
+    candidates_rejected: int = 0
+    candidates_unresolved: int = 0
+    candidates_lost_to_errors: int = 0
+    stage_errors: list[str] = Field(default_factory=list)
 
 
 class GapScholarResult(BaseModel):
@@ -554,18 +689,22 @@ class GapScholarResult(BaseModel):
     paper_title: str
     paper_source: str
     num_pages: int
+    research_question: str = ""
     summary: str = ""
     disclaimer: str = AI_DISCLAIMER
     reader: Optional[ReaderOutput] = None
     lenses: list[ReviewLens] = Field(default_factory=list)
     citation_scout: Optional[CitationScoutOutput] = None
     top_gaps: list[FinalGapCard] = Field(default_factory=list)
+    unverified_candidates: list[FinalGapCard] = Field(default_factory=list)
     rejected_gaps: list[RejectedGap] = Field(default_factory=list)
+    accounting: Optional[ExecutionAccounting] = None
     routing_trace: list[RoutingTraceEntry] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     total_tokens: int = 0
     elapsed_ms: int = 0
     model: str = ""
+    models_used: dict[str, list[str]] = Field(default_factory=dict)
     truncated: bool = False
     truncation_note: str = ""
     markdown_report: str = ""

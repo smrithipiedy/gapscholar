@@ -1,73 +1,82 @@
-"""Tests for seamless Groq <-> Gemini fallback on 429/413 TPM exhaustion."""
-
-from __future__ import annotations
-
+"""Hosted requests with fake credentials and mocked HTTP."""
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
+import httpx
+import pytest
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.services import llm
+from app.config import Settings
 
 
-class _TinySchema(BaseModel):
+class Answer(BaseModel):
     answer: str
 
 
-def test_invoke_structured_falls_back_from_groq_429_to_gemini():
-    llm._clear_cooldowns()
-    prompt = ChatPromptTemplate.from_messages([("human", "{q}")])
-    fake_settings = MagicMock(
-        active_provider="groq",
-        groq_api_key="gsk-test-key",
-        groq_model="openai/gpt-oss-120b",
-        gemini_api_key="AIza-test-key",
-        gemini_model="gemini-2.5-flash",
-    )
+def invoke(agent):
+    return llm.invoke_structured(prompt=ChatPromptTemplate.from_template("{q}"),
+                                 schema=Answer, agent_name=agent, variables={"q": "hi"})
 
-    calls: list[str] = []
 
-    def fake_build(provider: str, temperature: float = 0.2, max_retries: int = 2):
-        calls.append(provider)
-        return provider
-
-    def fake_once(model, p, schema, vars_):
-        if model == "groq":
-            raise RuntimeError(
-                "Error code: 429 - {'error': {'message': 'Rate limit reached ... tokens per minute (TPM)', 'code': 'rate_limit_exceeded'}}"
-            )
-        return _TinySchema(answer="from-gemini"), {
-            "started_at": "2026-12-28T00:00:00+00:00",
-            "elapsed_ms": 50,
-            "prompt_tokens": 10,
-            "completion_tokens": 5,
-            "total_tokens": 15,
+@pytest.mark.parametrize("agent,model", [
+    ("critic", "openai/gpt-oss-120b"), ("baseline", "openai/gpt-oss-120b"),
+    ("defender", "qwen/qwen3.8-27b"), ("reader", "openai/gpt-oss-120b"),
+])
+def test_groq_routing(agent, model):
+    settings = Settings(_env_file=None, groq_api_key="fake", groq_model="", defender_model="", gemini_model="")
+    with patch.object(llm, "get_settings", return_value=settings), patch.object(llm.httpx, "Client") as factory:
+        post = factory.return_value.__enter__.return_value.post
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {
+            "choices": [{"finish_reason": "stop", "message": {"content": '{"answer":"ok"}'}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 4},
         }
+        result, usage = invoke(agent)
+        post.assert_called_once()
+        assert post.call_args.kwargs["json"]["model"] == model
+        assert result.answer == "ok" and usage["total_tokens"] == 7
 
-    with (
-        patch.object(llm, "get_settings", return_value=fake_settings),
-        patch.object(llm, "_build_chat_model", side_effect=fake_build),
-        patch.object(llm, "_invoke_once", side_effect=fake_once),
-    ):
-        parsed, tel = llm.invoke_structured(prompt=prompt, schema=_TinySchema, variables={"q": "hi"})
 
-    assert parsed.answer == "from-gemini"
-    assert tel["total_tokens"] == 15
-    assert calls == ["groq", "gemini"]
+def test_reader_opt_in():
+    settings = Settings(_env_file=None, gemini_model="gemini-test", gemini_api_key="fake")
+    with patch.object(llm, "get_settings", return_value=settings), patch.object(llm.httpx, "Client") as factory:
+        post = factory.return_value.__enter__.return_value.post
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": '{"answer":"ok"}'}]}}]}
+        assert invoke("reader")[1]["provider"] == "gemini"
+        assert post.call_args.kwargs["headers"] == {"x-goog-api-key": "fake"}
 
-    # Next call during cooldown skips straight to gemini without stalling on groq again!
-    calls.clear()
-    with (
-        patch.object(llm, "get_settings", return_value=fake_settings),
-        patch.object(llm, "_build_chat_model", side_effect=fake_build),
-        patch.object(llm, "_invoke_once", side_effect=fake_once),
-    ):
-        parsed2, _ = llm.invoke_structured(prompt=prompt, schema=_TinySchema, variables={"q": "next"})
 
-    assert parsed2.answer == "from-gemini"
-    assert calls == ["gemini"]
-    llm._clear_cooldowns()
+def test_quota_never_switches_provider_or_retries_baseline():
+    with patch.object(llm.httpx, "Client") as factory:
+        post = factory.return_value.__enter__.return_value.post
+        post.return_value.status_code = 429
+        with pytest.raises(RuntimeError, match="quota"):
+            invoke("baseline")
+        post.assert_called_once()
+
+
+def test_reader_retries_temporary_503_before_switching():
+    settings = Settings(_env_file=None, gemini_model="gemini-test", gemini_api_key="fake")
+    with (patch.object(llm, "get_settings", return_value=settings),
+          patch.object(llm.time, "sleep"), patch.object(llm.httpx, "Client") as factory):
+        post = factory.return_value.__enter__.return_value.post
+        post.side_effect = [
+            httpx.Response(503),
+            httpx.Response(200, json={"candidates": [{"finishReason": "STOP", "content": {
+                "parts": [{"text": '{"answer":"ok"}'}]}}]}),
+        ]
+        assert invoke("reader")[0].answer == "ok"
+        assert post.call_count == 2
+
+
+def test_provider_prefixed_overrides():
+    settings = Settings(_env_file=None, defender_model="gemini:gemini-test", ranker_model="groq:test")
+    assert settings.route("defender") == ("gemini", "gemini-test")
+    assert settings.route("orchestrator") == ("groq", "test")

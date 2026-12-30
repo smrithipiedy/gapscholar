@@ -86,24 +86,8 @@ class RunLogger:
     def elapsed_ms(self) -> int:
         return int((time.perf_counter() - self.t0) * 1000)
 
-    def to_dict(self) -> dict[str, Any]:
-        with self._lock:
-            return {
-                "run_id": self.run_id,
-                "started_at": self.started_at,
-                "total_elapsed_ms": self.elapsed_ms,
-                "total_tokens": sum(e.total_tokens for e in self.entries),
-                "metadata": self.metadata,
-                "agents": [e.model_dump() for e in self.entries],
-            }
-
-    def save(self) -> Path:
-        with self._lock:
-            self._flush_unlocked()
-        return self.path
-
-    def _flush_unlocked(self) -> None:
-        payload = {
+    def _payload_unlocked(self) -> dict[str, Any]:
+        return {
             "run_id": self.run_id,
             "started_at": self.started_at,
             "total_elapsed_ms": int((time.perf_counter() - self.t0) * 1000),
@@ -111,7 +95,18 @@ class RunLogger:
             "metadata": self.metadata,
             "agents": [e.model_dump() for e in self.entries],
         }
-        self.path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def to_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return self._payload_unlocked()
+
+    def save(self) -> Path:
+        with self._lock:
+            self._flush_unlocked()
+        return self.path
+
+    def _flush_unlocked(self) -> None:
+        self.path.write_text(json.dumps(self._payload_unlocked(), indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 # Lightweight in-memory registry for active run loggers (no database required).
