@@ -25,7 +25,6 @@ from urllib.parse import quote_plus
 import httpx
 
 from app.config import get_settings
-from app.services.logger import get_active_logger
 from app.schemas import ExternalPaper
 
 USER_AGENT = "GapScholar/1.0 (https://github.com/gapscholar)"
@@ -43,46 +42,20 @@ class _GlobalRateLimiter:
         self._lock = threading.Lock()
         self._last_request_at = 0.0
 
-    def wait(self, max_rps: Optional[float] = None) -> int:
+    def wait(self, max_rps: Optional[float] = None) -> None:
         rps = max_rps if max_rps is not None else get_settings().academic_api_rps
         if rps <= 0:
-            return 0
+            return
         min_interval = 1.0 / rps
-        waited_ms = 0
         with self._lock:
             now = time.monotonic()
             elapsed = now - self._last_request_at
             if self._last_request_at > 0 and elapsed < min_interval:
-                sleep_s = min_interval - elapsed
-                time.sleep(sleep_s)
-                waited_ms = int(sleep_s * 1000)
+                time.sleep(min_interval - elapsed)
             self._last_request_at = time.monotonic()
-        return waited_ms
 
 
 _GLOBAL_RATE_LIMITER = _GlobalRateLimiter()
-
-_PROVIDER_API_LIMITERS: dict[str, _GlobalRateLimiter] = {
-    "semantic_scholar": _GlobalRateLimiter(),
-    "openalex": _GlobalRateLimiter(),
-    "arxiv": _GlobalRateLimiter(),
-}
-
-
-def _provider_rps(provider: str) -> float:
-    s = get_settings()
-    if provider == "semantic_scholar":
-        return s.academic_api_rps
-    if provider == "openalex":
-        return s.openalex_rps
-    if provider == "arxiv":
-        return s.arxiv_rps
-    return s.academic_api_rps
-
-
-def _wait_for_api_provider(provider: str) -> int:
-    limiter = _PROVIDER_API_LIMITERS.get(provider, _GLOBAL_RATE_LIMITER)
-    return limiter.wait(max_rps=_provider_rps(provider))
 
 # Short circuit-breaker for Semantic Scholar when it returns 429 so we fall
 # back to OpenAlex immediately instead of stalling 10-30s per query.
@@ -138,16 +111,6 @@ def _write_cache(key: str, data: Any) -> None:
         pass
 
 
-def _api_provider_from_url(url: str) -> str:
-    if "semanticscholar" in url:
-        return "semantic_scholar"
-    if "openalex" in url:
-        return "openalex"
-    if "arxiv" in url:
-        return "arxiv"
-    return "http"
-
-
 def _request_with_backoff(
     url: str,
     *,
@@ -159,38 +122,11 @@ def _request_with_backoff(
     """HTTP GET with exponential backoff + jitter on 429 / 5xx / transient errors."""
     last_exc: Optional[Exception] = None
     req_headers = {"User-Agent": USER_AGENT, **(headers or {})}
-    lg = get_active_logger()
-    start_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    t0 = time.perf_counter()
-    start_off = int((t0 - lg.t0) * 1000) if lg else 0
-    total_wait_ms = 0
-    retries_done = 0
-    provider = _api_provider_from_url(url)
-
-    def _record(err: Optional[str] = None) -> None:
-        if lg is None:
-            return
-        t_end = time.perf_counter()
-        lg.log_call(
-            kind="api",
-            label=url.split("?")[0].split("/")[-1] or "get",
-            provider=provider,
-            start_offset_ms=start_off,
-            end_offset_ms=int((t_end - lg.t0) * 1000),
-            started_at=start_iso,
-            ended_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            elapsed_ms=int((t_end - t0) * 1000),
-            retries=retries_done,
-            rate_limit_wait_ms=total_wait_ms,
-            cache_hit=False,
-            error=err,
-        )
 
     with httpx.Client(timeout=timeout, follow_redirects=True) as client:
         for attempt in range(max_retries + 1):
-            # One shared rate limiter per API provider (S2 stays <= 0.9 req/s without blocking OpenAlex/arXiv)
-            waited = _wait_for_api_provider(provider)
-            total_wait_ms += waited or 0
+            # Enforce global 1 req/sec across all agents, threads, and retries
+            _GLOBAL_RATE_LIMITER.wait()
             try:
                 resp = client.get(url, params=params, headers=req_headers)
                 if resp.status_code == 429 or resp.status_code >= 500:
@@ -202,26 +138,17 @@ def _request_with_backoff(
                     else:
                         delay = (0.8 * (2 ** attempt)) + random.uniform(0.05, 0.4)
                     time.sleep(delay)
-                    total_wait_ms += int(delay * 1000)
-                    retries_done += 1
                     continue
                 resp.raise_for_status()
-                _record()
                 return resp
             except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
                 last_exc = exc
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500 and exc.response.status_code != 429:
-                    _record(str(exc)[:180])
                     raise
                 if attempt == max_retries:
-                    _record(str(exc)[:180])
                     raise
-                delay = (0.8 * (2 ** attempt)) + random.uniform(0.05, 0.4)
-                time.sleep(delay)
-                total_wait_ms += int(delay * 1000)
-                retries_done += 1
+                time.sleep((0.8 * (2 ** attempt)) + random.uniform(0.05, 0.4))
 
-    _record(str(last_exc)[:180] if last_exc else "failed")
     raise RuntimeError(f"Request failed after retries: {last_exc}")
 
 
@@ -253,15 +180,15 @@ def search_semantic_scholar(
     params = {
         "query": query,
         "limit": limit,
-        "fields": "paperId,title,authors,year,publicationDate,venue,abstract,url,externalIds,citationCount",
+        "fields": "paperId,title,authors,year,venue,abstract,url,externalIds,citationCount",
     }
     try:
         resp = _request_with_backoff(
             "https://api.semanticscholar.org/graph/v1/paper/search",
             params=params,
             headers=headers,
-            max_retries=0,
-            timeout=6.0,
+            max_retries=1,
+            timeout=10.0,
         )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 429:
@@ -282,7 +209,6 @@ def search_semantic_scholar(
                 title=title,
                 authors=authors[:6],
                 year=item.get("year"),
-                publication_date=str(item.get("publicationDate") or item.get("year") or ""),
                 venue=(item.get("venue") or "").strip(),
                 abstract=((item.get("abstract") or "").strip())[:700],
                 url=(item.get("url") or f"https://www.semanticscholar.org/paper/{s2_id}"),
@@ -295,75 +221,6 @@ def search_semantic_scholar(
         )
     _write_cache(cache_key, [p.model_dump() for p in papers])
     return papers
-
-
-def fetch_s2_references(s2_paper_id: str, limit: int = 8) -> list[ExternalPaper]:
-    """Fetch reference papers cited BY the input paper from Semantic Scholar."""
-    raw_id = s2_paper_id.removeprefix("s2:")
-    if not raw_id or _s2_in_cooldown():
-        return []
-    cache_key = f"s2:refs:{limit}:{raw_id}"
-    cached = _read_cache(cache_key)
-    if cached is not None:
-        return [ExternalPaper(**{**p, "relation": "reference"}) for p in cached]
-
-    settings = get_settings()
-    headers = {}
-    s2_key = _clean_optional_key(settings.semantic_scholar_api_key)
-    if s2_key:
-        headers["x-api-key"] = s2_key
-
-    params = {
-        "limit": limit,
-        "fields": (
-            "citedPaper.paperId,citedPaper.title,citedPaper.authors,citedPaper.year,"
-            "citedPaper.publicationDate,citedPaper.venue,citedPaper.abstract,citedPaper.url,"
-            "citedPaper.externalIds,citedPaper.citationCount"
-        ),
-    }
-    try:
-        resp = _request_with_backoff(
-            f"https://api.semanticscholar.org/graph/v1/paper/{quote_plus(raw_id)}/references",
-            params=params,
-            headers=headers,
-            max_retries=0,
-            timeout=6.0,
-        )
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code == 429:
-            _trip_s2_cooldown()
-        raise
-
-    rows = resp.json().get("data") or []
-    papers: list[ExternalPaper] = []
-    for row in rows:
-        item = row.get("citedPaper") or {}
-        title = (item.get("title") or "").strip()
-        cid = item.get("paperId") or ""
-        if not title or not cid:
-            continue
-        ext = item.get("externalIds") or {}
-        authors = [a.get("name", "").strip() for a in (item.get("authors") or []) if a.get("name")]
-        papers.append(
-            ExternalPaper(
-                paper_id=f"s2:{cid}",
-                title=title,
-                authors=authors[:6],
-                year=item.get("year"),
-                publication_date=str(item.get("publicationDate") or item.get("year") or ""),
-                venue=(item.get("venue") or "").strip(),
-                abstract=((item.get("abstract") or "").strip())[:700],
-                url=(item.get("url") or f"https://www.semanticscholar.org/paper/{cid}"),
-                doi=str(ext.get("DOI") or ""),
-                arxiv_id=str(ext.get("ArXiv") or ""),
-                citation_count=item.get("citationCount"),
-                relation="reference",
-                source_api="semantic_scholar",
-            )
-        )
-    _write_cache(cache_key, [p.model_dump() for p in papers])
-    return papers
-
 
 
 def fetch_s2_citing_papers(s2_paper_id: str, limit: int = 6) -> list[ExternalPaper]:
@@ -406,7 +263,6 @@ def fetch_s2_citing_papers(s2_paper_id: str, limit: int = 6) -> list[ExternalPap
                 title=title,
                 authors=authors[:6],
                 year=item.get("year"),
-                publication_date=str(item.get("publicationDate") or item.get("year") or ""),
                 venue=(item.get("venue") or "").strip(),
                 abstract=((item.get("abstract") or "").strip())[:700],
                 url=(item.get("url") or f"https://www.semanticscholar.org/paper/{cid}"),
@@ -419,8 +275,6 @@ def fetch_s2_citing_papers(s2_paper_id: str, limit: int = 6) -> list[ExternalPap
         )
     _write_cache(cache_key, [p.model_dump() for p in papers])
     return papers
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -489,7 +343,6 @@ def search_openalex(
                 title=title,
                 authors=authors[:6],
                 year=item.get("publication_year"),
-                publication_date=str(item.get("publication_date") or item.get("publication_year") or ""),
                 venue=(source_info.get("display_name") or "").strip(),
                 abstract=abstract,
                 url=landing_url,
@@ -501,8 +354,6 @@ def search_openalex(
         )
     _write_cache(cache_key, [p.model_dump() for p in papers])
     return papers
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -530,12 +381,7 @@ def search_arxiv(
         "sortBy": "relevance",
         "sortOrder": "descending",
     }
-    resp = _request_with_backoff(
-        "https://export.arxiv.org/api/query",
-        params=params,
-        max_retries=0,
-        timeout=5.0,
-    )
+    resp = _request_with_backoff("https://export.arxiv.org/api/query", params=params)
     root = ET.fromstring(resp.text)
     papers: list[ExternalPaper] = []
     for entry in root.findall("atom:entry", ARXIV_NS):
@@ -558,7 +404,6 @@ def search_arxiv(
                 title=title,
                 authors=authors[:6],
                 year=year,
-                publication_date=published[:10] if published else "",
                 venue="arXiv",
                 abstract=summary[:700],
                 url=f"https://arxiv.org/abs/{arxiv_id}",
@@ -569,8 +414,6 @@ def search_arxiv(
         )
     _write_cache(cache_key, [p.model_dump() for p in papers])
     return papers
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -592,45 +435,12 @@ def deduplicate_papers(papers: list[ExternalPaper]) -> list[ExternalPaper]:
     return result
 
 
-def _paper_date_comparable(p: ExternalPaper) -> Optional[str]:
-    """Normalize a paper's date to YYYY-MM-DD for cutoff filtering, or None if undated."""
-    raw = (p.publication_date or "").strip()
-    if re.match(r"^\d{4}-\d{2}-\d{2}$", raw):
-        return raw
-    if re.match(r"^\d{4}-\d{2}$", raw):
-        return f"{raw}-01"
-    if re.match(r"^\d{4}$", raw):
-        return f"{raw}-01-01"
-    if p.year and 1900 <= int(p.year) <= 2100:
-        return f"{int(p.year):04d}-01-01"
-    return None
-
-
-def filter_papers_by_cutoff(papers: list[ExternalPaper], cutoff_date: Optional[str]) -> list[ExternalPaper]:
-    """Ignore papers published after `cutoff_date` (YYYY-MM-DD).
-
-    Per master prompt: when a cutoff date is set, exclude UNDATED papers too.
-    """
-    cutoff = (cutoff_date or "").strip()[:10]
-    if not cutoff or not re.match(r"^\d{4}-\d{2}-\d{2}$", cutoff):
-        return papers
-    kept: list[ExternalPaper] = []
-    for p in papers:
-        pdate = _paper_date_comparable(p)
-        if pdate is None:
-            continue  # Exclude undated papers when a cutoff is set
-        if pdate <= cutoff:
-            kept.append(p)
-    return kept
-
-
 def search_academic_papers(
     query: str,
     *,
     limit_per_source: int = 5,
     relation: str = "related",
     include_arxiv: bool = True,
-    cutoff_date: Optional[str] = None,
 ) -> tuple[list[ExternalPaper], list[str], list[str]]:
     """Search Semantic Scholar, fall back to OpenAlex on error/empty, optionally add arXiv.
 
@@ -671,8 +481,4 @@ def search_academic_papers(
         except Exception as exc:
             warnings.append(f"arXiv search failed ({exc}).")
 
-    return (
-        filter_papers_by_cutoff(deduplicate_papers(papers), cutoff_date),
-        list(dict.fromkeys(sources_used)),
-        warnings,
-    )
+    return deduplicate_papers(papers), list(dict.fromkeys(sources_used)), warnings

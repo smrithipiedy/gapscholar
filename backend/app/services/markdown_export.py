@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from app.schemas import BaselineResult, GapScholarResult
+from app.schemas import AI_DISCLAIMER, BaselineResult, GapScholarResult
 
 
 def build_markdown_report(result: GapScholarResult) -> str:
     lines: list[str] = [
         f"# GapScholar Report: {result.paper_title}",
+        "",
+        f"> **Disclaimer:** {AI_DISCLAIMER}",
         "",
         f"- **Run ID:** `{result.run_id}`",
         f"- **Mode:** `{result.mode}`",
@@ -30,10 +32,20 @@ def build_markdown_report(result: GapScholarResult) -> str:
             lines.append(f"- **{lens.name}** (`{lens.id}`): {lens.rationale}")
         lines.append("")
 
-    lines.append(f"## Top Verified Research Gaps ({len(result.top_gaps)})")
+    if result.routing_trace:
+        lines.append("## Supervisor Routing Trace")
+        lines.append("")
+        for entry in result.routing_trace:
+            lines.append(
+                f"- `{entry.supervisor}` step {entry.step} → **`{entry.next_agent}`** "
+                f"({entry.decided_by}): {entry.reason}"
+            )
+        lines.append("")
+
+    lines.append(f"## Top Ranked Research Gaps ({len(result.top_gaps)})")
     lines.append("")
     if not result.top_gaps:
-        lines.append("_No gaps survived verification._")
+        lines.append("_No gaps survived checks._")
         lines.append("")
     else:
         for gap in result.top_gaps:
@@ -51,19 +63,26 @@ def build_markdown_report(result: GapScholarResult) -> str:
             lines.append("")
             lines.append(f"**Problem:** {gap.problem}")
             lines.append("")
-            lines.append("**Verified Evidence:**")
+            lines.append("**Supporting Quotes:**")
             for ev in gap.evidence:
-                badge = "✓ Verified" if ev.verified else "✗ Unverified"
+                badge = "quote found in paper" if ev.verified else "not checked / quote not found"
                 lines.append(f'- (p.{ev.page}, {badge}) "{ev.quote}"')
             lines.append("")
+            if gap.what_tested:
+                lines.append(f"**What Was Tested:** {gap.what_tested}")
+            if gap.what_not_tested:
+                lines.append(f"**What Was Not Tested:** {gap.what_not_tested}")
+            if gap.closest_experiment:
+                cite = f" ({gap.citation_ref})" if gap.citation_ref else ""
+                lines.append(f"**Closest Experiment{cite}:** {gap.closest_experiment}")
             if gap.defender_challenge:
-                lines.append(f"**Defender Challenge:** {gap.defender_challenge}")
+                lines.append(f"**Defender Verdict (`{gap.defender_action}`):** {gap.defender_challenge}")
                 lines.append("")
             if gap.novelty_rationale:
                 lines.append(f"**Novelty Check (`{gap.novelty_status}`):** {gap.novelty_rationale}")
                 lines.append("")
             if gap.closest_work:
-                lines.append("**Closest Work (API-verified citations):**")
+                lines.append("**Closest Work (returned by APIs):**")
                 for p in gap.closest_work:
                     year = f" ({p.year})" if p.year else ""
                     link = f" — {p.url}" if p.url else ""
@@ -105,6 +124,10 @@ def build_baseline_markdown(result: BaselineResult) -> str:
         f"- **Total Tokens:** {result.total_tokens:,}",
         f"- **Verified Quotes:** {result.verified_quote_count}/{len(result.gaps)}",
         f"- **Elapsed Time:** {result.elapsed_ms / 1000:.2f}s",
+    ]
+    if result.truncated:
+        lines.append(f"- **Input Status:** {result.truncation_note or 'TRUNCATED'}")
+    lines.extend([
         "",
         "## Summary",
         "",
@@ -112,7 +135,7 @@ def build_baseline_markdown(result: BaselineResult) -> str:
         "",
         "## Gaps (Single-Prompt Baseline)",
         "",
-    ]
+    ])
     for i, g in enumerate(result.gaps, start=1):
         lines.append(f"### {i}. {g.title}")
         lines.append(f"- **Confidence:** `{g.confidence}`")

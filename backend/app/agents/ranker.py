@@ -7,8 +7,7 @@ import json
 from langchain_core.prompts import ChatPromptTemplate
 
 from app.schemas import ConfidenceLevel, FinalGapCard, NoveltyCheckedGap, RankerLLMOutput, RejectedGap
-from app.services.llm import DATA_SECURITY_RULE
-from app.services.model_factory import invoke_for_agent
+from app.services.llm import DATA_SECURITY_RULE, invoke_structured
 from app.services.logger import get_logger
 from app.services.verifier import deduplicate_candidate_gaps
 
@@ -21,12 +20,15 @@ RANKER_PROMPT = ChatPromptTemplate.from_messages([
             "Score each verified research gap from 1 (weak) to 5 (strong) on:\n"
             "- `evidence_score`: strength and directness of the verified quotes (penalize weak/speculative gaps).\n"
             "- `novelty_score`: openness based on novelty_status AND retrieval_coverage.\n"
-            "  * NEVER give high novelty (4-5) when `literature_verified` is false or `retrieval_coverage` is 'none'.\n"
+            "  * NEVER give high novelty (4-5) when `literature_verified` is false or `retrieval_coverage` is 'none' "
+            "or `novelty_status` is 'not checked'.\n"
             "  * Score 'partial overlap' lower than verified 'no match found', and 'direct overlap' lowest (<=2).\n"
             "- `feasibility_score`: how practical and testable the suggested experiment is.\n"
-            "Assign `confidence` ('low', 'medium', or 'high') strictly matching evidence quality.\n"
-            "If two gaps describe the same underlying research problem with different wording, "
-            "set `duplicate_of_gap_id` on the weaker one to the stronger gap's `gap_id`."
+            "Assign `confidence` ('low', 'medium', or 'high') strictly matching evidence quality:\n"
+            "- ANY 'not checked' item (novelty or defender) MUST get `confidence='low'`.\n"
+            "Merge rule: set `duplicate_of_gap_id` on the weaker gap ONLY if ONE single experiment would answer BOTH gaps.\n"
+            "Do NOT merge gaps that require different experiments, even if they share vocabulary.\n"
+            "Never pad the list; returning zero ranked gaps is allowed when none are well-supported."
         ),
     ),
     (
@@ -81,8 +83,10 @@ def _calibrate_confidence(
         or verified_quotes == 0
         or item.classification == "unsupported"
         or item.novelty_status == "not checked"
+        or item.defender_action == "not checked"
+        or "not checked" in (item.defender_challenge or "").lower()
     ):
-        level = min(level, 0)  # low (required when novelty is not checked)
+        level = min(level, 0)  # low
     elif (
         item.gap.is_hypothesis
         or verified_quotes < 2
@@ -121,11 +125,15 @@ def run_ranker(state: dict, *, llm=None) -> dict:
             )
         return {"final_gaps": []}
 
-    # 0. Hard-block any ADDRESSED, ALREADY_ADDRESSED, UNSUPPORTED, or SCOPE_MISMATCH gaps.
+    # 0. Hard-block any ALREADY_ADDRESSED or UNSUPPORTED gaps — Ranker may NEVER promote them.
     eligible: list[NoveltyCheckedGap] = []
     blocked_rejected: list[RejectedGap] = []
     for item in incoming:
-        if item.classification in ("addressed", "already_addressed", "unsupported", "scope_mismatch"):
+        if (
+            item.classification in ("already_addressed", "unsupported")
+            or item.defender_action == "reject"
+            or not item.quote_supports_claim
+        ):
             blocked_rejected.append(
                 RejectedGap(
                     gap_id=item.gap.gap_id,
@@ -143,7 +151,8 @@ def run_ranker(state: dict, *, llm=None) -> dict:
     if not eligible:
         return {"final_gaps": [], "rejected_gaps": blocked_rejected}
 
-    # 1. Deterministic underlying-problem dedup & evidence merge BEFORE ranking
+    # 1. Conservative dedup only when problems are essentially the same;
+    #    LLM handles semantic "one experiment would answer both" merging via duplicate_of_gap_id.
     checked, dup_rejected = _dedupe_checked_items(eligible)
     dup_rejected = [*blocked_rejected, *dup_rejected]
 
@@ -154,6 +163,9 @@ def run_ranker(state: dict, *, llm=None) -> dict:
             "origin": item.gap.origin,
             "capability_type": item.gap.capability_type,
             "classification": item.classification,
+            "defender_action": item.defender_action,
+            "closest_experiment": item.closest_experiment,
+            "citation_ref": item.citation_ref,
             "partially_addresses": item.partially_addresses,
             "title": item.gap.title,
             "problem": item.gap.problem,
@@ -169,13 +181,13 @@ def run_ranker(state: dict, *, llm=None) -> dict:
         for item in checked
     ]
 
-    parsed, telemetry = invoke_for_agent(
-        role="advisor",
+    parsed, telemetry = invoke_structured(
         prompt=RANKER_PROMPT,
         schema=RankerLLMOutput,
         variables={"gaps_json": json.dumps(payload, indent=2)},
         temperature=0.1,
         llm=llm,
+        prefer_strong=True,
     )
 
     score_map = {s.gap_id: s for s in parsed.ranked}
@@ -228,13 +240,17 @@ def run_ranker(state: dict, *, llm=None) -> dict:
                 problem=item.gap.problem,
                 evidence=item.gap.evidence,
                 defender_challenge=item.defender_challenge,
+                defender_action=item.defender_action,
+                closest_experiment=item.closest_experiment,
+                citation_ref=item.citation_ref,
+                what_tested=item.gap.what_tested,
+                what_not_tested=item.gap.what_not_tested,
+                quote_supports_claim=item.quote_supports_claim,
+                support_check_note=item.support_check_note,
                 novelty_status=item.novelty_status,
                 novelty_rationale=item.novelty_rationale,
                 closest_work=item.closest_work,
                 suggested_experiment=exp,
-                why_it_matters=item.gap.why_it_matters,
-                compute_needed=item.gap.compute_needed,
-                difficulty=item.gap.difficulty,
                 confidence=conf,
                 evidence_score=ev_s,
                 novelty_score=nov_s,
@@ -244,7 +260,6 @@ def run_ranker(state: dict, *, llm=None) -> dict:
                 revision_count=item.gap.revision_count,
                 origin=item.gap.origin,
                 capability_type=item.gap.capability_type,
-                output_type=item.gap.output_type,
                 is_hypothesis=item.gap.is_hypothesis,
                 retrieval_coverage=item.retrieval_coverage,
                 literature_verified=item.literature_verified,
@@ -252,17 +267,6 @@ def run_ranker(state: dict, *, llm=None) -> dict:
                 classification=item.classification,
                 partially_addresses=item.partially_addresses,
                 contradictory_evidence=item.contradictory_evidence,
-                verification_status=item.gap.verification_status,
-                claims=item.gap.claims,
-                check_scope=item.check_scope,
-                overlap_evidence_sentence=item.overlap_evidence_sentence,
-                what_tested=item.gap.what_tested or item.partially_addresses,
-                what_tested_page=item.gap.what_tested_page,
-                what_not_tested=item.gap.what_not_tested or item.gap.problem,
-                inferences=item.gap.inferences,
-                data_public=item.gap.data_public,
-                code_public=item.gap.code_public,
-                manual_check_notes=item.gap.manual_check_notes,
             )
         )
 

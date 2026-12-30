@@ -10,10 +10,8 @@ Endpoints:
 
 from __future__ import annotations
 
-import asyncio
 import json
 import threading
-import time
 import uuid
 from typing import AsyncIterator, Literal, Optional
 
@@ -24,17 +22,13 @@ from fastapi.responses import PlainTextResponse, StreamingResponse
 from app.agents.baseline import run_baseline
 from app.config import get_settings
 from app.graph import build_live_graph
-from app.schemas import GapScholarResult, ParsedPaper
-from app.services.callbacks import GapScholarCallbackHandler
+from app.schemas import AI_DISCLAIMER, GapScholarResult, ParsedPaper
 from app.services.llm import get_active_model_status, set_model_status
 from app.services.logger import RunLogger, register_logger, unregister_logger
 from app.services.markdown_export import build_markdown_report
-from app.services.paper_ingestion import (
-    RestrictedPaperError,
-    ingest_paper_from_url,
-)
 from app.services.pdf_loader import (
     PDFValidationError,
+    fetch_pdf_bytes_from_url,
     parse_pdf_bytes,
 )
 
@@ -54,11 +48,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Lightweight in-memory store for Markdown downloads & background runs (no DB)
+# Lightweight in-memory store for Markdown downloads during the server session (no DB)
 _REPORT_STORE: dict[str, str] = {}
 _REPORT_LOCK = threading.Lock()
-_RUN_STORE: dict[str, dict] = {}
-_RUN_LOCK = threading.Lock()
 
 
 def _sse_event(event: str, data: dict) -> str:
@@ -83,13 +75,12 @@ async def _load_paper(
 
     if url and url.strip():
         try:
-            return ingest_paper_from_url(url.strip())
-        except RestrictedPaperError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
+            raw, final_url = fetch_pdf_bytes_from_url(url.strip())
+            return parse_pdf_bytes(raw, source=final_url)
         except PDFValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    raise HTTPException(status_code=400, detail="Upload a PDF file or provide a public research paper URL.")
+    raise HTTPException(status_code=400, detail="Upload a PDF file or provide a public PDF URL.")
 
 
 def _node_status_message(node_name: str, update: dict) -> str:
@@ -146,8 +137,6 @@ def health():
 async def analyze_paper(
     file: Optional[UploadFile] = File(default=None),
     url: Optional[str] = Form(default=None),
-    run_mode: Literal["verified", "quick"] = Form(default="verified"),
-    cutoff_date: Optional[str] = Form(default=None),
 ):
     """Stream live SSE updates as each LangGraph node executes, then emit final result."""
     paper = await _load_paper(file, url)
@@ -166,21 +155,14 @@ async def analyze_paper(
     run_id = f"live-{uuid.uuid4().hex[:10]}"
 
     async def event_stream() -> AsyncIterator[str]:
-        loop = asyncio.get_running_loop()
-        queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
-
-        def _push(ev: str, data: dict) -> None:
-            loop.call_soon_threadsafe(queue.put_nowait, _sse_event(ev, data))
-
         run_logger = RunLogger(
             run_id,
             metadata={"mode": "live", "source": paper.source, "title": paper.title, "num_pages": paper.num_pages},
-            event_sink=_push,
         )
         register_logger(run_logger)
         set_model_status(provider=s.active_provider, model=s.active_model, state="running")
 
-        _push(
+        yield _sse_event(
             "start",
             {
                 "run_id": run_id,
@@ -188,101 +170,136 @@ async def analyze_paper(
                 "paper_title": paper.title,
                 "num_pages": paper.num_pages,
                 "source": paper.source,
-                "ingestion": paper.ingestion.model_dump() if paper.ingestion else None,
                 "provider": s.active_provider,
                 "model": s.active_model,
                 "model_state": "running",
             },
         )
 
-        def _worker() -> None:
-            accumulated: dict = {
-                "candidate_gaps": [],
-                "defended_gaps": [],
-                "rejected_gaps": [],
-                "warnings": [],
-            }
-            try:
-                wrapper = _make_event_node_wrapper(run_logger, _push)
-                compiled = build_live_graph(use_checkpointer=True, node_wrapper=wrapper)
-                cb_handler = GapScholarCallbackHandler(run_id=run_id)
-                run_config = {
-                    "configurable": {"thread_id": run_id},
-                    "callbacks": [cb_handler],
-                }
-                initial_state = {
+        # Accumulate final state from LangGraph hierarchical subgraph stream chunks
+        accumulated: dict = {
+            "candidate_gaps": [],
+            "defended_gaps": [],
+            "rejected_gaps": [],
+            "routing_trace": [],
+            "warnings": [],
+        }
+        try:
+            compiled = build_live_graph()
+            initial_state = {"run_id": run_id, "paper": paper}
+
+            # subgraphs=True emits (namespace_tuple, {node_name: partial_state_dict})
+            # so the UI sees BOTH supervisors and every child agent live as it runs.
+            for namespace, chunk in compiled.stream(
+                initial_state,
+                stream_mode="updates",
+                subgraphs=True,
+            ):
+                if not isinstance(chunk, dict):
+                    continue
+                # Extract supervisor name from namespace tuple (e.g. ('analysis_supervisor:...',))
+                supervisor_name = ""
+                if namespace:
+                    supervisor_name = str(namespace[0]).split(":")[0]
+
+                for node_name, update in chunk.items():
+                    if not isinstance(update, dict):
+                        continue
+                    # Skip top-level duplicate subgraph completion events for state accumulation
+                    # (child nodes already streamed their individual updates above).
+                    if not namespace:
+                        continue
+                    for k, v in update.items():
+                        if k in ("candidate_gaps", "defended_gaps", "rejected_gaps", "routing_trace", "warnings"):
+                            accumulated[k].extend(v or [])
+                        else:
+                            accumulated[k] = v
+
+                    live = get_active_model_status()
+                    new_routes = [
+                        r.model_dump() if hasattr(r, "model_dump") else r
+                        for r in (update.get("routing_trace") or [])
+                    ]
+                    if new_routes:
+                        for rt in new_routes:
+                            yield _sse_event(
+                                "routing_decision",
+                                {
+                                    **rt,
+                                    "tokens": run_logger.total_tokens,
+                                    "elapsed_ms": run_logger.elapsed_ms,
+                                    "provider": live["provider"],
+                                    "model": live["model"],
+                                    "model_state": live["state"],
+                                },
+                            )
+                        continue
+
+                    if node_name in ("critics_done_node", "revision_done_node"):
+                        continue
+
+                    yield _sse_event(
+                        "agent_update",
+                        {
+                            "supervisor": supervisor_name,
+                            "agent": node_name,
+                            "status": "done",
+                            "message": _node_status_message(node_name, update),
+                            "tokens": run_logger.total_tokens,
+                            "elapsed_ms": run_logger.elapsed_ms,
+                            "provider": live["provider"],
+                            "model": live["model"],
+                            "model_state": live["state"],
+                        },
+                    )
+
+            live = get_active_model_status()
+            set_model_status(provider=live["provider"], model=live["model"], state="ready")
+            reader_out = accumulated.get("reader_output")
+            result = GapScholarResult(
+                run_id=run_id,
+                mode="live",
+                paper_title=(reader_out.title if reader_out and reader_out.title else paper.title),
+                paper_source=paper.source,
+                num_pages=paper.num_pages,
+                summary=(reader_out.summary if reader_out else ""),
+                disclaimer=AI_DISCLAIMER,
+                reader=reader_out,
+                lenses=accumulated.get("lenses", []),
+                citation_scout=accumulated.get("citation_scout"),
+                top_gaps=accumulated.get("final_gaps", []),
+                rejected_gaps=accumulated.get("rejected_gaps", []),
+                routing_trace=accumulated.get("routing_trace", []),
+                warnings=list(dict.fromkeys(accumulated.get("warnings", []))),
+                total_tokens=run_logger.total_tokens,
+                elapsed_ms=run_logger.elapsed_ms,
+                model=f"{live['provider']}:{live['model']}",
+                agent_logs_path=str(run_logger.path),
+            )
+            result.markdown_report = build_markdown_report(result)
+            run_logger.save()
+
+            with _REPORT_LOCK:
+                _REPORT_STORE[run_id] = result.markdown_report
+
+            yield _sse_event("result", result.model_dump())
+
+        except Exception as exc:
+            live = get_active_model_status()
+            set_model_status(provider=live["provider"], model=live["model"], state="error")
+            run_logger.log_agent("pipeline", step="error", error=str(exc))
+            yield _sse_event(
+                "error",
+                {
+                    "message": str(exc),
                     "run_id": run_id,
-                    "paper": paper,
-                    "cutoff_date": (cutoff_date or "").strip() or None,
-                    "run_mode": run_mode,
-                }
-
-                for chunk in compiled.stream(initial_state, config=run_config, stream_mode="updates"):
-                    for node_name, update in chunk.items():
-                        if not isinstance(update, dict):
-                            continue
-                        for k, v in update.items():
-                            if k in ("candidate_gaps", "defended_gaps", "rejected_gaps", "warnings"):
-                                accumulated[k].extend(v or [])
-                            else:
-                                accumulated[k] = v
-                        if node_name == "planner":
-                            _push("lenses", {"lenses": [{"id": l.id, "name": l.name} for l in update.get("lenses", [])]})
-
-                live = get_active_model_status()
-                set_model_status(provider=live["provider"], model=live["model"], state="ready")
-                reader_out = accumulated.get("reader_output")
-                result = GapScholarResult(
-                    run_id=run_id,
-                    mode="live",
-                    paper_title=(reader_out.title if reader_out and reader_out.title else paper.title),
-                    paper_source=paper.source,
-                    num_pages=paper.num_pages,
-                    summary=(reader_out.summary if reader_out else ""),
-                    reader=reader_out,
-                    lenses=accumulated.get("lenses", []),
-                    citation_scout=accumulated.get("citation_scout"),
-                    top_gaps=accumulated.get("final_gaps", []),
-                    rejected_gaps=accumulated.get("rejected_gaps", []),
-                    warnings=list(dict.fromkeys(accumulated.get("warnings", []))),
-                    total_tokens=run_logger.total_tokens,
-                    elapsed_ms=run_logger.elapsed_ms,
-                    model=f"{live['provider']}:{live['model']}",
-                    agent_logs_path=str(run_logger.path),
-                )
-                result.markdown_report = build_markdown_report(result)
-                run_logger.save()
-
-                with _REPORT_LOCK:
-                    _REPORT_STORE[run_id] = result.markdown_report
-
-                _push("result", result.model_dump())
-
-            except Exception as exc:
-                live = get_active_model_status()
-                set_model_status(provider=live["provider"], model=live["model"], state="error")
-                run_logger.log_agent("pipeline", step="error", error=str(exc))
-                _push(
-                    "error",
-                    {
-                        "message": str(exc),
-                        "run_id": run_id,
-                        "provider": live["provider"],
-                        "model": live["model"],
-                        "model_state": "error",
-                    },
-                )
-            finally:
-                unregister_logger(run_id)
-                loop.call_soon_threadsafe(queue.put_nowait, None)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            yield item
+                    "provider": live["provider"],
+                    "model": live["model"],
+                    "model_state": "error",
+                },
+            )
+        finally:
+            unregister_logger(run_id)
 
     return StreamingResponse(
         event_stream(),
@@ -338,278 +355,3 @@ def download_markdown_report(run_id: str):
         media_type="text/markdown; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="gapscholar-{run_id}.md"'},
     )
-
-
-# ---------------------------------------------------------------------------
-# Master-prompt background run endpoints (page-refresh recovery via GET /api/runs/{id})
-# ---------------------------------------------------------------------------
-
-def _make_event_node_wrapper(run_logger: RunLogger, emit_fn):
-    """Wrap every LangGraph node to emit accurate start / done / failed SSE events."""
-    def _wrap(node_name: str, fn):
-        def _wrapped(state: dict):
-            live = get_active_model_status()
-            extra = {}
-            if node_name == "critic":
-                lens = state.get("lens")
-                extra = {
-                    "critic_index": int(state.get("critic_index", 0)),
-                    "lens_id": getattr(lens, "id", ""),
-                    "lens_name": getattr(lens, "name", ""),
-                    "is_revision": state.get("revision_gap") is not None,
-                }
-            emit_fn(
-                "agent_update",
-                {
-                    "agent": node_name,
-                    "status": "running",
-                    "message": (
-                        f"Revising {extra['lens_name']}..."
-                        if extra.get("is_revision")
-                        else (f"Analyzing {extra['lens_name']}..." if node_name == "critic" else f"Starting {node_name}...")
-                    ),
-                    "tokens": run_logger.total_tokens,
-                    "elapsed_ms": run_logger.elapsed_ms,
-                    "provider": live["provider"],
-                    "model": live["model"],
-                    "model_state": live["state"],
-                    **extra,
-                },
-            )
-            try:
-                update = fn(state)
-            except Exception as exc:
-                live = get_active_model_status()
-                emit_fn(
-                    "agent_update",
-                    {
-                        "agent": node_name,
-                        "status": "failed",
-                        "message": f"{node_name} failed: {str(exc)[:180]}",
-                        "tokens": run_logger.total_tokens,
-                        "elapsed_ms": run_logger.elapsed_ms,
-                        "provider": live["provider"],
-                        "model": live["model"],
-                        "model_state": live["state"],
-                        **extra,
-                    },
-                )
-                raise
-            live = get_active_model_status()
-            emit_fn(
-                "agent_update",
-                {
-                    "agent": node_name,
-                    "status": "done",
-                    "message": _node_status_message(node_name, update if isinstance(update, dict) else {}),
-                    "tokens": run_logger.total_tokens,
-                    "elapsed_ms": run_logger.elapsed_ms,
-                    "provider": live["provider"],
-                    "model": live["model"],
-                    "model_state": live["state"],
-                    **extra,
-                },
-            )
-            return update
-        return _wrapped
-    return _wrap
-
-
-def _execute_background_run(
-    run_id: str,
-    paper: ParsedPaper,
-    mode: str,
-    cutoff_date: Optional[str],
-    run_mode: str = "verified",
-) -> None:
-    s = get_settings()
-
-    def _emit(event: str, data: dict) -> None:
-        with _RUN_LOCK:
-            rec = _RUN_STORE.get(run_id)
-            if rec is not None:
-                rec["events"].append({"event": event, "data": data, "ts": time.time()})
-
-    run_logger = RunLogger(
-        run_id,
-        metadata={
-            "mode": mode,
-            "source": paper.source,
-            "title": paper.title,
-            "num_pages": paper.num_pages,
-            "cutoff_date": cutoff_date,
-        },
-        event_sink=_emit,
-    )
-    register_logger(run_logger)
-
-    try:
-        if mode == "baseline":
-            set_model_status(provider=s.active_provider, model=s.active_model, state="running")
-            _emit("start", {"run_id": run_id, "mode": "baseline", "paper_title": paper.title, "num_pages": paper.num_pages})
-            b_res = run_baseline(paper, run_id=run_id)
-            with _REPORT_LOCK:
-                _REPORT_STORE[run_id] = b_res.markdown_report
-            with _RUN_LOCK:
-                _RUN_STORE[run_id]["status"] = "done"
-                _RUN_STORE[run_id]["result"] = b_res.model_dump()
-            _emit("result", b_res.model_dump())
-            set_model_status(provider=s.active_provider, model=s.active_model, state="ready")
-            return
-
-        set_model_status(provider=s.active_provider, model=s.active_model, state="running")
-        _emit(
-            "start",
-            {
-                "run_id": run_id,
-                "mode": "full",
-                "paper_title": paper.title,
-                "num_pages": paper.num_pages,
-                "cutoff_date": cutoff_date,
-                "ingestion": paper.ingestion.model_dump() if paper.ingestion else None,
-                "provider": s.active_provider,
-                "model": s.active_model,
-                "model_state": "running",
-            },
-        )
-        accumulated: dict = {"candidate_gaps": [], "defended_gaps": [], "rejected_gaps": [], "warnings": []}
-        wrapper = _make_event_node_wrapper(run_logger, _emit)
-        compiled = build_live_graph(use_checkpointer=True, node_wrapper=wrapper)
-        cb_handler = GapScholarCallbackHandler(run_id=run_id)
-        cfg = {"configurable": {"thread_id": run_id}, "callbacks": [cb_handler]}
-        init_state = {"run_id": run_id, "paper": paper, "cutoff_date": cutoff_date, "run_mode": run_mode}
-
-        for chunk in compiled.stream(init_state, config=cfg, stream_mode="updates"):
-            for node_name, update in chunk.items():
-                if not isinstance(update, dict):
-                    continue
-                for k, v in update.items():
-                    if k in ("candidate_gaps", "defended_gaps", "rejected_gaps", "warnings"):
-                        accumulated[k].extend(v or [])
-                    else:
-                        accumulated[k] = v
-                if node_name == "planner":
-                    lenses_payload = [{"id": l.id, "name": l.name} for l in update.get("lenses", [])]
-                    _emit("lenses", {"lenses": lenses_payload})
-
-        live = get_active_model_status()
-        set_model_status(provider=live["provider"], model=live["model"], state="ready")
-        reader_out = accumulated.get("reader_output")
-        result = GapScholarResult(
-            run_id=run_id,
-            mode="live",
-            paper_title=(reader_out.title if reader_out and reader_out.title else paper.title),
-            paper_source=paper.source,
-            num_pages=paper.num_pages,
-            summary=(reader_out.summary if reader_out else ""),
-            reader=reader_out,
-            lenses=accumulated.get("lenses", []),
-            citation_scout=accumulated.get("citation_scout"),
-            top_gaps=accumulated.get("final_gaps", []),
-            rejected_gaps=accumulated.get("rejected_gaps", []),
-            warnings=list(dict.fromkeys(accumulated.get("warnings", []))),
-            total_tokens=run_logger.total_tokens,
-            elapsed_ms=run_logger.elapsed_ms,
-            model=f"{live['provider']}:{live['model']}",
-            agent_logs_path=str(run_logger.path),
-        )
-        result.markdown_report = build_markdown_report(result)
-        run_logger.save()
-        with _REPORT_LOCK:
-            _REPORT_STORE[run_id] = result.markdown_report
-        with _RUN_LOCK:
-            _RUN_STORE[run_id]["status"] = "done"
-            _RUN_STORE[run_id]["result"] = result.model_dump()
-        _emit("result", result.model_dump())
-    except Exception as exc:
-        live = get_active_model_status()
-        set_model_status(provider=live["provider"], model=live["model"], state="error")
-        run_logger.log_agent("pipeline", step="error", error=str(exc))
-        with _RUN_LOCK:
-            _RUN_STORE[run_id]["status"] = "error"
-            _RUN_STORE[run_id]["error"] = str(exc)
-        _emit("error", {"message": str(exc), "run_id": run_id})
-    finally:
-        unregister_logger(run_id)
-
-
-@app.post("/api/runs")
-async def create_run(
-    file: Optional[UploadFile] = File(default=None),
-    url: Optional[str] = Form(default=None),
-    mode: Literal["full", "baseline"] = Form(default="full"),
-    run_mode: Literal["verified", "quick"] = Form(default="verified"),
-    cutoff_date: Optional[str] = Form(default=None),
-):
-    """Start a background GapScholar run (full pipeline or baseline) with refresh recovery."""
-    paper = await _load_paper(file, url)
-    s = get_settings()
-    if not s.active_api_key_configured:
-        raise HTTPException(status_code=503, detail=f"No API key configured for provider '{s.active_provider}'.")
-
-    prefix = "base" if mode == "baseline" else "live"
-    run_id = f"{prefix}-{uuid.uuid4().hex[:10]}"
-    clean_cutoff = (cutoff_date or "").strip() or None
-    with _RUN_LOCK:
-        _RUN_STORE[run_id] = {
-            "run_id": run_id,
-            "mode": mode,
-            "cutoff_date": clean_cutoff,
-            "status": "running",
-            "events": [],
-            "result": None,
-            "error": None,
-        }
-
-    thread = threading.Thread(
-        target=_execute_background_run,
-        args=(run_id, paper, mode, clean_cutoff, run_mode),
-        daemon=True,
-    )
-    thread.start()
-    return {"run_id": run_id, "status": "running", "mode": mode, "cutoff_date": clean_cutoff}
-
-
-@app.get("/api/runs/{run_id}")
-def get_run(run_id: str):
-    """Fetch full state and results for a run (supports page refresh recovery)."""
-    with _RUN_LOCK:
-        rec = _RUN_STORE.get(run_id)
-    if rec is None:
-        raise HTTPException(status_code=404, detail="Run not found.")
-    return rec
-
-
-@app.get("/api/runs/{run_id}/events")
-async def stream_run_events(run_id: str):
-    """Replay recorded events and stream live SSE updates until the run finishes."""
-    with _RUN_LOCK:
-        if run_id not in _RUN_STORE:
-            raise HTTPException(status_code=404, detail="Run not found.")
-
-    async def gen() -> AsyncIterator[str]:
-        idx = 0
-        while True:
-            with _RUN_LOCK:
-                rec = _RUN_STORE.get(run_id)
-                if rec is None:
-                    break
-                events = rec["events"][idx:]
-                status = rec["status"]
-            for ev in events:
-                idx += 1
-                yield _sse_event(ev["event"], ev["data"])
-            if status in ("done", "error") and not events:
-                break
-            await asyncio.sleep(0.25)
-
-    return StreamingResponse(
-        gen(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
-    )
-
-
-@app.get("/api/runs/{run_id}/report.md", response_class=PlainTextResponse)
-def download_run_markdown(run_id: str):
-    return download_markdown_report(run_id)

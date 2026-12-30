@@ -111,71 +111,8 @@ def verify_quote_on_page(paper: ParsedPaper, page_num: int, quote: str, min_char
     return False, f"Quote not found verbatim on page {page_num}."
 
 
-def match_quote_in_paper(
-    paper: ParsedPaper,
-    page_num: int,
-    quote: str,
-    min_chars: int = 12,
-) -> tuple[bool, int, str, str]:
-    """Deterministic code-only quote matcher & repairer (NO extra LLM call!).
-
-    Returns (verified, resolved_page, resolved_quote, note):
-    1. Exact/normalized/ellipsis/token match on `page_num`.
-    2. Unique exact match on another page (auto-corrects off-by-one page number).
-    3. High-overlap (>=0.85 token containment) sentence match on `page_num`, returning
-       the ACTUAL verbatim PDF sentence so nothing is ever fabricated.
-    """
-    ok, note = verify_quote_on_page(paper, page_num, quote, min_chars=min_chars)
-    if ok:
-        return True, page_num, quote, note
-
-    norm_quote = _strip_edge_punctuation(normalize_for_match(quote))
-    if len(norm_quote) < min_chars:
-        return False, page_num, quote, note
-
-    # 2. Check other pages for exact verbatim match
-    hits: list[int] = []
-    for p in paper.pages:
-        if p.page != page_num and norm_quote in normalize_for_match(p.text):
-            hits.append(p.page)
-    if len(hits) == 1:
-        return True, hits[0], quote, f"Auto-corrected page from {page_num} to {hits[0]} (exact verbatim match)."
-
-    # 3. High-containment sentence match on the cited page (never fabricates text)
-    q_tokens = set(re.findall(r"[a-z0-9]{3,}", norm_quote))
-    if 1 <= page_num <= len(paper.pages) and len(q_tokens) >= 4:
-        raw_page = paper.pages[page_num - 1].text
-        sentences = re.split(r"(?<=[.!?])\s+|\n+", raw_page)
-        best_sent = ""
-        best_ratio = 0.0
-        for sent in sentences:
-            s_clean = sent.strip()
-            if len(s_clean) < min_chars or len(s_clean) > 400:
-                continue
-            s_tokens = set(re.findall(r"[a-z0-9]{3,}", normalize_for_match(s_clean)))
-            if not s_tokens:
-                continue
-            ratio = len(q_tokens & s_tokens) / len(q_tokens)
-            if ratio > best_ratio:
-                best_ratio = ratio
-                best_sent = s_clean
-        if best_ratio >= 0.85 and best_sent:
-            return True, page_num, best_sent, f"Matched actual verbatim sentence on page {page_num} (overlap={best_ratio:.2f})."
-
-    return False, page_num, quote, note
-
-
-def quote_supports_claim(quote: str, claim_text: str) -> bool:
-    """Quick deterministic check that a quote shares substantive terms with the claim it supports."""
-    q_toks = {t for t in re.findall(r"[a-z]{4,}", normalize_for_match(quote)) if t not in _STOPWORDS}
-    c_toks = {t for t in re.findall(r"[a-z]{4,}", normalize_for_match(claim_text)) if t not in _STOPWORDS}
-    if not q_toks or not c_toks:
-        return True
-    return len(q_toks & c_toks) >= 1
-
-
 def verify_evidence_list(paper: ParsedPaper, evidence: list[EvidenceItem]) -> tuple[list[EvidenceItem], bool, str]:
-    """Verify every EvidenceItem in a gap's evidence list (with deterministic code-only repair).
+    """Verify every EvidenceItem in a gap's evidence list.
 
     Returns (updated_evidence, all_passed, failure_reason).
     Per project rule: if ANY quote fails verification, the gap is rejected.
@@ -188,9 +125,9 @@ def verify_evidence_list(paper: ParsedPaper, evidence: list[EvidenceItem]) -> tu
     all_passed = True
 
     for item in evidence:
-        ok, resolved_page, resolved_quote, note = match_quote_in_paper(paper, item.page, item.quote)
+        ok, note = verify_quote_on_page(paper, item.page, item.quote)
         updated.append(
-            item.model_copy(update={"page": resolved_page, "quote": resolved_quote, "verified": ok, "match_note": note})
+            item.model_copy(update={"verified": ok, "match_note": note})
         )
         if not ok:
             all_passed = False
@@ -222,23 +159,8 @@ def sanitize_novelty_label(label: str) -> str:
     low = (label or "").strip().lower()
     if "proven" in low or low in ("novel", "definitely novel", "confirmed novel", "no match"):
         return "no match found"
-    if low in (
-        "no match found",
-        "partial overlap",
-        "direct overlap",
-        "likely solved",
-        "not checked",
-        "already solved",
-        "partly covered",
-        "none found in searched sources",
-    ):
+    if low in ("no match found", "partial overlap", "direct overlap", "likely solved", "not checked"):
         return low
-    if "already" in low:
-        return "already solved"
-    if "partly" in low:
-        return "partly covered"
-    if "none found" in low:
-        return "none found in searched sources"
     if "direct" in low:
         return "direct overlap"
     if "solved" in low or "exists" in low:
@@ -414,14 +336,6 @@ def _primary_eval_dimensions(title: str, problem: str) -> set[str]:
         dims.add("statistical_sig")
     if any(k in low for k in ("author-agent bias", "author agent bias", "sycophanc", "self-preference")):
         dims.add("speculative_bias")
-    if any(k in low for k in ("trajectory length", "step count", "turn count", "horizon length")):
-        dims.add("trajectory_length")
-    if any(k in low for k in ("repository structure", "non-standard repo", "unseen repo", "project convention")):
-        dims.add("repo_structure")
-    if any(k in low for k in ("task complexity", "complexity-stratified", "command-set sensitivity", "aci command")):
-        dims.add("task_complexity")
-    if any(k in low for k in ("evaluation harness", "harness sensitivity", "test harness", "harness validity")):
-        dims.add("harness_validity")
     return dims
 
 
@@ -511,13 +425,14 @@ def find_relevant_paper_snippets(
     title: str,
     problem: str,
     *,
-    max_snippets: int = 3,
-    snippet_chars: int = 420,
+    max_snippets: int = 5,
+    snippet_chars: int = 460,
 ) -> list[dict]:
-    """Deterministically scan ALL extracted pages of the paper for evidence relevant to a gap.
+    """Deterministically scan ALL extracted pages of the paper using several phrasings.
 
-    Ensures the Defender sees tables, ablations, correlation analyses, model comparisons,
-    and limitations from ANY page of the PDF — even when prompt excerpts are truncated.
+    Expands concepts into related synonyms and also searches for table rows and
+    'with/without' ablation conditions so Defender never misses evidence phrased
+    differently from the proposed gap.
     """
     concepts = problem_concept_set(title, problem)
     # Also include raw content keywords from title/problem (e.g. "table", "rebuttal", "length")
@@ -525,16 +440,22 @@ def find_relevant_paper_snippets(
         t for t in re.findall(r"[a-z0-9\-]{4,}", f"{title} {problem}".lower())
         if t not in _STOPWORDS
     }
+    # Expand phrasings using reverse concept map so alternate wordings match
+    expanded_terms: set[str] = set(raw_terms)
+    for word, canon in _CONCEPT_MAP.items():
+        if canon in concepts:
+            expanded_terms.add(word)
     eval_markers = (
-        "table ", "ablation", "correlation", "spearman", "human eval",
+        "table ", "ablation", "correlation", "spearman", "pearson", "human eval",
         "precision", "recall", "specificity", "limitation", "future work",
         "open-source", "closed-source", "non-ai", "error analysis", "runtime",
+        "w/o ", "without ", "with ", "baseline", "random", "majority",
     )
 
     scored: list[tuple[int, int, str]] = []
     for p in paper.pages:
         lines = [ln.strip() for ln in p.text.split("\n") if ln.strip()]
-        # Build sliding windows of ~4 lines so table headers + values stay together
+        # Build sliding windows of ~5 lines so table headers + values stay together
         step = 3
         for start in range(0, max(1, len(lines)), step):
             chunk = " ".join(lines[start : start + 5])
@@ -542,10 +463,11 @@ def find_relevant_paper_snippets(
                 continue
             low = chunk.lower()
             term_hits = sum(2 for t in raw_terms if t in low)
+            expanded_hits = sum(1 for t in expanded_terms if t not in raw_terms and t in low)
             concept_hits = sum(1 for c in concepts if c.replace("_", " ") in low or c.split("_")[0] in low)
             eval_hits = sum(1 for m in eval_markers if m in low)
-            total = term_hits + concept_hits + eval_hits
-            if term_hits >= 1 and total >= 3:
+            total = term_hits + expanded_hits + concept_hits + eval_hits
+            if (term_hits >= 1 or expanded_hits >= 2) and total >= 3:
                 scored.append((total, p.page, chunk[:snippet_chars]))
 
     scored.sort(key=lambda x: (-x[0], x[1]))
@@ -559,18 +481,30 @@ def find_relevant_paper_snippets(
         results.append({"page": pg, "score": score, "snippet": text})
         if len(results) >= max_snippets:
             break
-    # Guarantee at least 1 experiment/ablation/table hit from anywhere in the paper
-    # so Defender always sees key empirical results before saying something wasn't tested.
-    if not any("table" in r["snippet"].lower() or "ablation" in r["snippet"].lower() for r in results):
-        fallback_hits: list[tuple[int, int, str]] = []
-        for p in paper.pages:
-            low = p.text.lower()
-            if "table " in low or "ablation" in low or "experiment" in low:
-                score = (3 if "ablation" in low else 0) + (2 if "table " in low else 0) + (1 if "experiment" in low else 0)
-                fallback_hits.append((score, p.page, p.text[:snippet_chars]))
-        fallback_hits.sort(key=lambda x: (-x[0], x[1]))
-        if fallback_hits:
-            sc, pg, txt = fallback_hits[0]
-            results.append({"page": pg, "score": sc, "snippet": txt})
-
     return results
+
+
+def format_evidence_ledger(reader, *, max_rows: int = 80) -> str:
+    """Format the Reader's evidence ledger and claim-support map for Critics and Defender."""
+    if reader is None:
+        return "(No evidence ledger available.)"
+    lines: list[str] = []
+    ledger = getattr(reader, "evidence_ledger", []) or []
+    if ledger:
+        lines.append("EXPERIMENTS LEDGER (every table row / with-without condition):")
+        for row in ledger[:max_rows]:
+            ref = f" [{row.source_ref}]" if row.source_ref else ""
+            lines.append(
+                f"- {row.experiment_id} (p.{row.page}{ref}) | Q: {row.question} | "
+                f"Cond: {row.conditions} | Data: {row.datasets} | Baselines: {row.baselines} | "
+                f"Metrics: {row.metrics} | Result: {row.result}"
+            )
+    claim_support = getattr(reader, "claim_support", []) or []
+    if claim_support:
+        lines.append("\nAUTHOR CLAIMS & SUPPORTING EXPERIMENTS:")
+        for cs in claim_support[:max_rows]:
+            lines.append(
+                f"- [{cs.support_strength.upper()}] (p.{cs.page}) Claim: {cs.claim} "
+                f"-> Supported by: {cs.supporting_experiment}"
+            )
+    return "\n".join(lines) if lines else "(Evidence ledger is empty — inspect full paper text.)"

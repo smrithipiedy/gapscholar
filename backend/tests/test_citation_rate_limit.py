@@ -74,7 +74,7 @@ def test_429_retries_with_backoff_and_respects_rate_limiter():
 
     with (
         patch.object(citation_apis.httpx, "Client", return_value=mock_client),
-        patch.object(citation_apis, "_wait_for_api_provider", return_value=0) as mock_wait,
+        patch.object(citation_apis._GLOBAL_RATE_LIMITER, "wait") as mock_wait,
         patch.object(citation_apis.time, "sleep") as mock_sleep,
     ):
         out = citation_apis._request_with_backoff("https://api.semanticscholar.org/graph/v1/paper/search")

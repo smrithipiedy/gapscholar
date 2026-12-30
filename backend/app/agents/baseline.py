@@ -8,7 +8,7 @@ from langchain_core.prompts import ChatPromptTemplate
 
 from app.config import get_settings
 from app.schemas import BaselineGapResult, BaselineLLMOutput, BaselineResult, ParsedPaper
-from app.services.llm import DATA_SECURITY_RULE, invoke_structured, wrap_paper_data
+from app.services.llm import DATA_SECURITY_RULE, get_effective_max_chars, invoke_structured, wrap_paper_data
 from app.services.logger import RunLogger
 from app.services.markdown_export import build_baseline_markdown
 from app.services.pdf_loader import format_paper_with_pages
@@ -36,7 +36,19 @@ def run_baseline(paper: ParsedPaper, *, run_id: str | None = None, llm=None) -> 
     settings = get_settings()
     run_logger = RunLogger(rid, metadata={"mode": "baseline", "source": paper.source})
 
-    paper_text = format_paper_with_pages(paper, max_chars=settings.reader_max_chars)
+    max_chars = get_effective_max_chars("baseline")
+    full_chars = sum(len(f"[Page {p.page}]\n{p.text}\n") for p in paper.pages)
+    paper_text = format_paper_with_pages(paper, max_chars=max_chars)
+    truncated = (
+        full_chars > max_chars
+        or "omitted to fit token limit" in paper_text
+        or "truncated for token limit" in paper_text
+    )
+    truncation_note = (
+        f"TRUNCATED: Baseline saw {len(paper_text):,} of {full_chars:,} chars (limit {max_chars:,})."
+        if truncated
+        else ""
+    )
     parsed, telemetry = invoke_structured(
         prompt=BASELINE_PROMPT,
         schema=BaselineLLMOutput,
@@ -71,7 +83,7 @@ def run_baseline(paper: ParsedPaper, *, run_id: str | None = None, llm=None) -> 
         "baseline_single_prompt",
         step="single_call",
         **telemetry,
-        input_data={"title": paper.title, "num_pages": paper.num_pages},
+        input_data={"title": paper.title, "num_pages": paper.num_pages, "truncated": truncated},
         output_data={"gaps": len(gaps), "verified_quotes": verified_count},
     )
     run_logger.save()
@@ -85,7 +97,9 @@ def run_baseline(paper: ParsedPaper, *, run_id: str | None = None, llm=None) -> 
         verified_quote_count=verified_count,
         total_tokens=telemetry["total_tokens"],
         elapsed_ms=telemetry["elapsed_ms"],
-        model=settings.groq_model,
+        model=telemetry.get("model") or settings.active_model,
+        truncated=truncated,
+        truncation_note=truncation_note,
     )
     result.markdown_report = build_baseline_markdown(result)
     return result

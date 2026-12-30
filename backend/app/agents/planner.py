@@ -8,8 +8,7 @@ import re
 from langchain_core.prompts import ChatPromptTemplate
 
 from app.schemas import PlannerOutput, ReaderOutput
-from app.services.llm import DATA_SECURITY_RULE, wrap_paper_data
-from app.services.model_factory import invoke_for_agent
+from app.services.llm import DATA_SECURITY_RULE, invoke_structured, wrap_paper_data
 from app.services.logger import get_logger
 
 PLANNER_PROMPT = ChatPromptTemplate.from_messages([
@@ -18,12 +17,11 @@ PLANNER_PROMPT = ChatPromptTemplate.from_messages([
         (
             "You are the Planner agent in GapScholar.\n"
             f"{DATA_SECURITY_RULE}\n\n"
-            "Given the structured research profile and experimental coverage matrix of a paper, "
-            "design EXACTLY 3 distinct, non-overlapping review lenses SPECIFIC to this paper.\n"
-            "Draw from distinct dimensions (e.g., methodological completeness, experimental coverage, "
-            "generalization & robustness, evaluation validity, efficiency & scalability, unresolved "
-            "failure modes, practical applicability) — tie each lens directly to what the paper's "
-            "experiments establish vs. leave untested.\n"
+            "Given the structured summary of a research paper, design EXACTLY 3 distinct, "
+            "high-signal review lenses SPECIFIC to this paper's domain, method, datasets, and claims.\n"
+            "Avoid generic boilerplate lenses — tie each lens directly to something concrete in the paper "
+            "(for example: 'long_horizon_generalization', 'baseline_fairness', 'causal_identification', "
+            "'clinical_distribution_shift', 'compute_scaling_limits').\n"
             "For each lens provide:\n"
             "- a short snake_case `id`\n"
             "- a clear `name`\n"
@@ -49,35 +47,14 @@ def run_planner(state: dict, *, llm=None) -> dict:
     digest = {
         "title": reader.title,
         "summary": reader.summary,
-        "research_problem": reader.research_problem,
-        "assumptions": reader.assumptions[:6],
-        "baselines": reader.baselines[:8],
         "claims": [c.text for c in reader.claims[:8]],
         "method": [m.text for m in reader.method[:8]],
         "datasets": [d.text for d in reader.datasets[:6]],
         "metrics": [m.text for m in reader.metrics[:6]],
-        "experiments_and_ablations": [
-            f"[p.{e.page}] {e.text}" for e in reader.experiments_and_ablations[:10]
-        ],
-        "experimental_matrix": [
-            {
-                "question": row.research_question,
-                "method": row.method,
-                "variables": row.variables,
-                "population": row.population,
-                "findings": row.findings,
-                "not_established": row.not_established,
-                "page": row.evidence_page,
-            }
-            for row in reader.experimental_matrix[:10]
-        ],
         "limitations": [l.text for l in reader.limitations[:6]],
-        "future_work": [fw.text for fw in reader.future_work[:6]],
-        "conclusions": reader.conclusions,
     }
 
-    parsed, telemetry = invoke_for_agent(
-        role="gap_hunter",
+    parsed, telemetry = invoke_structured(
         prompt=PLANNER_PROMPT,
         schema=PlannerOutput,
         variables={"paper_digest": wrap_paper_data(json.dumps(digest, indent=2))},
